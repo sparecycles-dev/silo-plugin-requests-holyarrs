@@ -1,0 +1,261 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"google.golang.org/protobuf/types/known/structpb"
+
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
+)
+
+// fakeHolyArrs is a HolyArrs API with just enough behaviour for the router.
+type fakeHolyArrs struct {
+	mu        sync.Mutex
+	asks      map[int64]map[string]any
+	asked     []map[string]any
+	conflict  bool // POST /asks answers 409: already in the Library
+	titles    map[int64]map[string]any
+	versions  []map[string]any
+	downloads []map[string]any
+}
+
+func newFake() *fakeHolyArrs {
+	return &fakeHolyArrs{asks: map[int64]map[string]any{}, titles: map[int64]map[string]any{}}
+}
+
+func (f *fakeHolyArrs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Header.Get("X-Api-Key") != "hak_test" {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "sign in first"})
+		return
+	}
+	write := func(code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	switch {
+	case r.URL.Path == "/api/v1/health":
+		write(200, map[string]any{"ok": true})
+	case r.URL.Path == "/api/v1/pick-rules":
+		write(200, map[string]any{"pick_rules": []map[string]any{
+			{"id": 1, "name": "Standard", "kinds": []string{"movie", "show"}},
+			{"id": 2, "name": "4K", "kinds": []string{"movie", "show"}},
+			{"id": 3, "name": "Lossless first", "kinds": []string{"music"}},
+		}})
+	case r.URL.Path == "/api/v1/asks" && r.Method == http.MethodPost:
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.asked = append(f.asked, body)
+		if f.conflict {
+			write(409, map[string]any{"error": "already in the Library", "ready": true, "title_id": 77})
+			return
+		}
+		ask := map[string]any{"id": 5, "state": "approved", "title_id": 42, "kind": body["kind"]}
+		f.asks[5] = ask
+		write(201, map[string]any{"ask": ask})
+	case strings.HasPrefix(r.URL.Path, "/api/v1/asks/"):
+		ask, ok := f.asks[5]
+		if !ok || r.URL.Path != "/api/v1/asks/5" {
+			write(404, map[string]any{"error": "no such ask"})
+			return
+		}
+		write(200, ask)
+	case r.URL.Path == "/api/v1/titles/42/versions" && r.Method == http.MethodPost:
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		v := map[string]any{"id": 900, "label": body["label"], "pick_rules_id": body["pick_rules_id"]}
+		f.versions = append(f.versions, v)
+		write(201, v)
+	case r.URL.Path == "/api/v1/titles/42":
+		t := map[string]any{"id": 42, "kind": "movie", "versions": append([]map[string]any{{"id": 42, "label": "Main", "main": true}}, f.versions...)}
+		for k, v := range f.titles[42] {
+			t[k] = v
+		}
+		write(200, t)
+	case r.URL.Path == "/api/v1/downloads/view":
+		write(200, map[string]any{"downloads": f.downloads})
+	default:
+		write(404, map[string]any{"error": "not found: " + r.URL.Path})
+	}
+}
+
+func newTestRouter(t *testing.T, f *fakeHolyArrs) (*routerServer, *pluginv1.RouterConnection) {
+	t.Helper()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	cfg, _ := structpb.NewStruct(map[string]any{"four_k_pick_rules_id": "2"})
+	conn := &pluginv1.RouterConnection{Id: "c1", BaseUrl: srv.URL, ApiKey: "hak_test", Config: cfg}
+	return &routerServer{client: defaultClientFactory(srv.Client())}, conn
+}
+
+func movieRequest() *pluginv1.RequestDescriptor {
+	return &pluginv1.RequestDescriptor{MediaType: "movie", Title: "Moana 2", ExternalIds: map[string]string{"tmdb": "1241982", "imdb": "tt13622970"}}
+}
+
+func TestManifestLoads(t *testing.T) {
+	m, err := publicmanifest.Load(manifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := m.GetCapabilities()[0].GetRequestRouter()
+	if !rr.GetSupportsSeasons() || !rr.GetReportsDownloadProgress() {
+		t.Fatalf("descriptor = %v, want seasons and progress", rr)
+	}
+	if rr.GetWording().GetStep() != "HolyArrs" {
+		t.Fatalf("step = %q", rr.GetWording().GetStep())
+	}
+}
+
+func TestTestConnection(t *testing.T) {
+	r, conn := newTestRouter(t, newFake())
+	resp, err := r.TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: conn})
+	if err != nil || !resp.GetOk() {
+		t.Fatalf("ok=%v msg=%q err=%v", resp.GetOk(), resp.GetMessage(), err)
+	}
+	conn.ApiKey = "wrong"
+	resp, _ = r.TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: conn})
+	if resp.GetOk() || !strings.Contains(resp.GetMessage(), "API key") {
+		t.Fatalf("bad key: ok=%v msg=%q", resp.GetOk(), resp.GetMessage())
+	}
+}
+
+func TestListConfigOptionsOffersMoviePickRules(t *testing.T) {
+	r, conn := newTestRouter(t, newFake())
+	resp, err := r.ListConfigOptions(context.Background(), &pluginv1.ListConfigOptionsRequest{Connection: conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := resp.GetOptionsByField()["four_k_pick_rules_id"].GetOptions()
+	if len(opts) != 2 || opts[1].GetLabel() != "4K" {
+		t.Fatalf("options = %v, want Standard and 4K only", opts)
+	}
+}
+
+func TestFulfillSeriesAsksForRequestedSeasons(t *testing.T) {
+	f := newFake()
+	r, conn := newTestRouter(t, f)
+	req := &pluginv1.FulfillRequest{
+		Request:     &pluginv1.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tmdb": "2734", "tvdb": "75692"}, Seasons: []int32{26, 27}},
+		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p"}},
+		Connections: []*pluginv1.RouterConnection{conn},
+	}
+	resp, err := r.Fulfill(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.asked[0]; got["kind"] != "show" || got["id"] != "tmdb:2734" || len(got["seasons"].([]any)) != 2 {
+		t.Fatalf("ask body = %v", got)
+	}
+	tg := resp.GetTargets()[0]
+	if tg.GetExternalId() != "ask:5" || tg.GetStatus() != statusQueued {
+		t.Fatalf("target = %v", tg)
+	}
+}
+
+func TestFulfillAlreadyInLibraryCompletes(t *testing.T) {
+	f := newFake()
+	f.conflict = true
+	r, conn := newTestRouter(t, f)
+	resp, _ := r.Fulfill(context.Background(), &pluginv1.FulfillRequest{Request: movieRequest(), Qualities: []*pluginv1.RequestedQuality{{Id: "1080p"}}, Connections: []*pluginv1.RouterConnection{conn}})
+	tg := resp.GetTargets()[0]
+	if tg.GetExternalId() != "title:77" || tg.GetStatus() != statusCompleted {
+		t.Fatalf("target = %v", tg)
+	}
+}
+
+func TestFulfillTurnsAway4KShows(t *testing.T) {
+	r, conn := newTestRouter(t, newFake())
+	resp, _ := r.Fulfill(context.Background(), &pluginv1.FulfillRequest{
+		Request:     &pluginv1.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tvdb": "75692"}},
+		Qualities:   []*pluginv1.RequestedQuality{{Id: "2160p", Is4K: true}},
+		Connections: []*pluginv1.RouterConnection{conn},
+	})
+	if tg := resp.GetTargets()[0]; tg.GetStatus() != statusFailed {
+		t.Fatalf("target = %v, want failed", tg)
+	}
+}
+
+func TestCheckStatusReportsDownloadProgress(t *testing.T) {
+	f := newFake()
+	f.asks[5] = map[string]any{"id": 5, "state": "approved", "title_id": 42}
+	f.downloads = []map[string]any{
+		{"id": 1, "active": true, "title_id": 42, "version": "Main", "state": "downloading", "phase": "downloading", "progress": 0.25, "size": 1000},
+		{"id": 2, "active": false, "title_id": 42, "version": "Main", "state": "finished", "progress": 1, "size": 500},
+		{"id": 3, "active": true, "title_id": 99, "version": "Main", "progress": 0.5, "size": 700},
+	}
+	r, conn := newTestRouter(t, f)
+	resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+		Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "ask:5"}},
+		Connections: []*pluginv1.RouterConnection{conn},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := resp.GetStatuses()[0]
+	p := st.GetProgress()
+	if st.GetStatus() != statusDownloading || p.GetDownloads() != 1 || p.GetBytesTotal() != 1000 || p.GetBytesLeft() != 750 || p.GetPhase() != "downloading" {
+		t.Fatalf("status = %v", st)
+	}
+}
+
+func TestCheckStatusAvailableAndTurnedDown(t *testing.T) {
+	for state, want := range map[string]string{"available": statusCompleted, "turned_down": statusFailed, "asked": statusQueued} {
+		f := newFake()
+		f.asks[5] = map[string]any{"id": 5, "state": state, "title_id": 42}
+		r, conn := newTestRouter(t, f)
+		resp, _ := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+			Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "ask:5"}},
+			Connections: []*pluginv1.RouterConnection{conn},
+		})
+		if got := resp.GetStatuses()[0].GetStatus(); got != want {
+			t.Errorf("ask %s: status %s, want %s", state, got, want)
+		}
+	}
+}
+
+func TestCheckStatusAdds4KVersionOnce(t *testing.T) {
+	f := newFake()
+	f.asks[5] = map[string]any{"id": 5, "state": "approved", "title_id": 42}
+	r, conn := newTestRouter(t, f)
+	check := func() *pluginv1.TargetStatus {
+		resp, _ := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+			Targets:     []*pluginv1.TargetRef{{Quality: "2160p", ConnectionId: "c1", ExternalId: "4k:5"}},
+			Connections: []*pluginv1.RouterConnection{conn},
+		})
+		return resp.GetStatuses()[0]
+	}
+	if st := check(); st.GetStatus() != statusQueued {
+		t.Fatalf("first check = %v", st)
+	}
+	if st := check(); st.GetStatus() != statusQueued {
+		t.Fatalf("second check = %v", st)
+	}
+	if len(f.versions) != 1 || f.versions[0]["label"] != "4K" || f.versions[0]["pick_rules_id"] != float64(2) {
+		t.Fatalf("versions = %v, want one 4K Version with pick rules 2", f.versions)
+	}
+	f.titles[42] = map[string]any{"slots": []map[string]any{{"id": 1, "version_id": 900, "state": "in_library"}}}
+	if st := check(); st.GetStatus() != statusCompleted {
+		t.Fatalf("after import = %v", st)
+	}
+}
+
+func TestCheckStatusUnknownAskFails(t *testing.T) {
+	r, conn := newTestRouter(t, newFake())
+	resp, _ := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+		Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "ask:5"}},
+		Connections: []*pluginv1.RouterConnection{conn},
+	})
+	if st := resp.GetStatuses()[0]; st.GetStatus() != statusFailed {
+		t.Fatalf("status = %v, want failed for a missing ask", st)
+	}
+}
