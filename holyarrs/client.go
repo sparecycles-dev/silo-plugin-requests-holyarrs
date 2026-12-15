@@ -48,6 +48,20 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("HolyArrs answered %d", e.Status)
 }
 
+// ErrUnreachable wraps a failure to get any answer from HolyArrs.
+var ErrUnreachable = errors.New("HolyArrs could not be reached")
+
+// Temporary says whether err is an outage worth trying again later: no
+// answer at all, or a server error such as the 503 HolyArrs sends while it
+// starts. A refusal (4xx) is not.
+func Temporary(err error) bool {
+	if errors.Is(err, ErrUnreachable) {
+		return true
+	}
+	s := StatusOf(err)
+	return s >= 500 || s == http.StatusRequestTimeout
+}
+
 // StatusOf returns the HTTP status of a HolyArrs error, or 0.
 func StatusOf(err error) int {
 	var he *Error
@@ -78,7 +92,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("HolyArrs could not be reached: %w", err)
+		return fmt.Errorf("%w: %v", ErrUnreachable, err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
@@ -123,7 +137,8 @@ type Ask struct {
 }
 
 // AskResult is the answer to POST /asks. A 409 means the title is already
-// in the Library; Ready is then true and TitleID names it.
+// in the Library: TitleID names it, and Ready says whether the asked-for
+// copy is on disk, or false when HolyArrs only tracks it.
 type AskResult struct {
 	Ask     *Ask  `json:"ask"`
 	Already bool  `json:"already"`
@@ -141,7 +156,6 @@ func (c *Client) CreateAsk(ctx context.Context, in AskInput) (AskResult, error) 
 		errors.As(err, &he)
 		var conflict AskResult
 		if json.Unmarshal(he.Body, &conflict) == nil && (conflict.Ready || conflict.TitleID > 0) {
-			conflict.Ready = true
 			return conflict, nil
 		}
 	}
@@ -184,6 +198,22 @@ func (c *Client) Title(ctx context.Context, id int64) (Title, error) {
 	var out Title
 	err := c.do(ctx, http.MethodGet, "/titles/"+strconv.FormatInt(id, 10), nil, &out)
 	return out, err
+}
+
+// Season is the part of a GET /titles/{id}/seasons row the router reads.
+type Season struct {
+	Number    int `json:"number"`
+	Aired     int `json:"aired"`
+	InLibrary int `json:"in_library"` // aired or not, episodes with a file in the main Version
+}
+
+// Seasons lists a show's seasons with their episode counts.
+func (c *Client) Seasons(ctx context.Context, titleID int64) ([]Season, error) {
+	var out struct {
+		Seasons []Season `json:"seasons"`
+	}
+	err := c.do(ctx, http.MethodGet, "/titles/"+strconv.FormatInt(titleID, 10)+"/seasons", nil, &out)
+	return out.Seasons, err
 }
 
 // VersionInput is the body of POST /titles/{id}/versions.

@@ -18,7 +18,9 @@ Declares `supports_seasons` and `reports_download_progress`. 4K series requests 
 
 4K is off unless the connection's **HolyArrs takes 4K requests** switch (`supports_4k`) is on. Silo reads that same key: with it off, Silo sends no 4K tier at all, so requests don't end up with a failed 4K target beside a finished HD copy. With it on, pick the HolyArrs pick rules for 4K movies.
 
-Target ids the host stores: `ask:<id>`, `title:<id>` (already in the Library), `4k:<ask id>`, `4k-title:<title id>`.
+Target ids the host stores: `ask:<id>`, `title:<id>` (already in the Library and ready), `wait:<title id>` (in the Library, the asked-for copy not on disk yet: done once the movie's main copy, or every aired episode of the requested seasons, is), `4k:<ask id>`, `4k-title:<title id>`.
+
+When HolyArrs can't be reached or answers with a server error (such as the 503 it sends while starting), Fulfill returns an error, so Silo keeps the request approved and retries it with backoff. A refusal (4xx) is a failed target with HolyArrs' own words.
 
 ## Set up
 

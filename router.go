@@ -21,12 +21,14 @@ import (
 // CheckStatus, so the router keeps no state of its own.
 //
 //	ask:<ask id>       the main copy, asked for in HolyArrs
-//	title:<title id>   the main copy, already in the Library when asked
+//	title:<title id>   the main copy, already in the Library and ready when asked
+//	wait:<title id>    the title is in the Library, the asked-for copy not yet
 //	4k:<ask id>        a 4K Version, added once the ask has a title
 //	4k-title:<id>      a 4K Version of a title that was already in the Library
 const (
 	refAsk     = "ask"
 	refTitle   = "title"
+	refWait    = "wait"
 	ref4K      = "4k"
 	ref4KTitle = "4k-title"
 )
@@ -149,6 +151,11 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 	result, askErr := c.CreateAsk(ctx, in)
 	if askErr != nil {
 		log.Printf("holyarrs: ask %s %s failed: %v", in.Kind, in.ID, askErr)
+		// Silo retries a submission whose call errors, with backoff, while a
+		// failed target is final; an outage must not end the request.
+		if holyarrs.Temporary(askErr) {
+			return nil, fmt.Errorf("HolyArrs did not answer, Silo will try again: %s", plainError(askErr))
+		}
 	}
 
 	resp := &pluginv1.FulfillResponse{}
@@ -167,6 +174,9 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 		case result.Ready:
 			target.ExternalId = ref(refTitle, result.TitleID)
 			target.Status, target.ExternalStatus = statusCompleted, "in library"
+		case result.Ask == nil && result.TitleID > 0:
+			target.ExternalId = ref(refWait, result.TitleID)
+			target.Status, target.ExternalStatus = statusQueued, "waiting for the copy"
 		case result.Ask == nil:
 			target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
 		default:
@@ -209,6 +219,8 @@ func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatu
 		switch kind {
 		case refTitle:
 			st.Status, st.ExternalStatus = statusCompleted, "in library"
+		case refWait:
+			s.waitStatus(ctx, c, req.GetRequest(), st, id, downloads)
 		case refAsk:
 			ask, err := c.Ask(ctx, id)
 			if err != nil {
@@ -276,6 +288,80 @@ func (s *routerServer) fourKStatus(ctx context.Context, c *holyarrs.Client, cfg 
 	}
 	st.Status, st.ExternalStatus = statusQueued, "4K wanted"
 	s.withProgress(st, downloads, titleID, v.Label)
+}
+
+// waitStatus reports a title HolyArrs already had when asked, but without the
+// asked-for copy on disk. It is done once that copy is, judged the way
+// HolyArrs judges an ask ready.
+func (s *routerServer) waitStatus(ctx context.Context, c *holyarrs.Client, req *pluginv1.RequestDescriptor, st *pluginv1.TargetStatus, titleID int64, downloads []holyarrs.Download) {
+	var ready bool
+	if req.GetMediaType() == "series" {
+		seasons, err := c.Seasons(ctx, titleID)
+		if err != nil {
+			s.unreachable(st, err)
+			return
+		}
+		ready = seasonsReady(seasons, req.GetSeasons())
+	} else {
+		title, err := c.Title(ctx, titleID)
+		if err != nil {
+			s.unreachable(st, err)
+			return
+		}
+		ready = mainCopyReady(title)
+	}
+	if ready {
+		st.Status, st.ExternalStatus = statusCompleted, "in library"
+		return
+	}
+	st.Status, st.ExternalStatus = statusQueued, "waiting for the copy"
+	s.withProgress(st, downloads, titleID, "")
+}
+
+// mainCopyReady says whether the movie's main Version has its file.
+func mainCopyReady(t holyarrs.Title) bool {
+	for _, v := range t.Versions {
+		if !v.Main {
+			continue
+		}
+		for _, slot := range t.Slots {
+			if slot.VersionID == v.ID && slot.State == "in_library" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// seasonsReady says whether every aired episode of the wanted seasons has a
+// file. No seasons named means the whole show: every regular season, as
+// HolyArrs counts it, leaving out specials.
+func seasonsReady(seasons []holyarrs.Season, wanted []int32) bool {
+	want := map[int]bool{}
+	for _, n := range wanted {
+		want[int(n)] = true
+	}
+	if len(want) == 0 {
+		for _, s := range seasons {
+			if s.Number > 0 {
+				want[s.Number] = true
+			}
+		}
+	}
+	if len(want) == 0 {
+		return false
+	}
+	for _, s := range seasons {
+		if !want[s.Number] {
+			continue
+		}
+		delete(want, s.Number)
+		if s.Aired == 0 || s.InLibrary < s.Aired {
+			return false
+		}
+	}
+	// A wanted season HolyArrs doesn't list has nothing on disk yet.
+	return len(want) == 0
 }
 
 // withProgress turns a queued target into a downloading one when HolyArrs has
@@ -440,7 +526,7 @@ func parseRef(s string) (string, int64, bool) {
 		return "", 0, false
 	}
 	switch kind {
-	case refAsk, refTitle, ref4K, ref4KTitle:
+	case refAsk, refTitle, refWait, ref4K, ref4KTitle:
 		return kind, id, true
 	}
 	return "", 0, false

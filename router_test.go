@@ -21,6 +21,9 @@ type fakeHolyArrs struct {
 	asks      map[int64]map[string]any
 	asked     []map[string]any
 	conflict  bool // POST /asks answers 409: already in the Library
+	notReady  bool // with conflict: HolyArrs has the title but not the requested copy yet
+	askStatus int  // when set, POST /asks answers with this status instead
+	seasons   []map[string]any
 	titles    map[int64]map[string]any
 	versions  []map[string]any
 	downloads []map[string]any
@@ -56,8 +59,12 @@ func (f *fakeHolyArrs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.asked = append(f.asked, body)
+		if f.askStatus != 0 {
+			write(f.askStatus, map[string]any{"error": "HolyArrs is starting"})
+			return
+		}
 		if f.conflict {
-			write(409, map[string]any{"error": "already in the Library", "ready": true, "title_id": 77})
+			write(409, map[string]any{"error": "already in the Library", "ready": !f.notReady, "title_id": 77})
 			return
 		}
 		ask := map[string]any{"id": 5, "state": "approved", "title_id": 42, "kind": body["kind"]}
@@ -79,6 +86,14 @@ func (f *fakeHolyArrs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/v1/titles/42":
 		t := map[string]any{"id": 42, "kind": "movie", "versions": append([]map[string]any{{"id": 42, "label": "Main", "main": true}}, f.versions...)}
 		for k, v := range f.titles[42] {
+			t[k] = v
+		}
+		write(200, t)
+	case r.URL.Path == "/api/v1/titles/77/seasons":
+		write(200, map[string]any{"seasons": f.seasons})
+	case r.URL.Path == "/api/v1/titles/77":
+		t := map[string]any{"id": 77, "versions": []map[string]any{{"id": 7, "label": "Main", "main": true}}}
+		for k, v := range f.titles[77] {
 			t[k] = v
 		}
 		write(200, t)
@@ -350,5 +365,104 @@ func TestValidateWants4KPickRulesWhenSwitchOn(t *testing.T) {
 	resp, _ = r.Validate(context.Background(), &pluginv1.ValidateRequest{Connection: connWith(t, base, map[string]any{"supports_4k": false})})
 	if len(resp.GetFieldErrors()) != 0 {
 		t.Fatalf("field errors = %v, want none with 4K off", resp.GetFieldErrors())
+	}
+}
+
+func fulfillMovie(t *testing.T, r *routerServer, conn *pluginv1.RouterConnection) (*pluginv1.FulfillResponse, error) {
+	t.Helper()
+	return r.Fulfill(context.Background(), &pluginv1.FulfillRequest{Request: movieRequest(), Qualities: []*pluginv1.RequestedQuality{{Id: "1080p"}}, Connections: []*pluginv1.RouterConnection{conn}})
+}
+
+// HolyArrs answers "already in the Library" with ready false for a title it
+// has but whose copy is not on disk yet; that is not a finished request.
+func TestFulfillInLibraryButNotReadyStaysQueued(t *testing.T) {
+	f := newFake()
+	f.conflict, f.notReady = true, true
+	r, conn := newTestRouter(t, f)
+	resp, _ := fulfillMovie(t, r, conn)
+	if tg := resp.GetTargets()[0]; tg.GetStatus() != statusQueued || tg.GetExternalId() != "wait:77" {
+		t.Fatalf("target = %v, want queued as wait:77", tg)
+	}
+}
+
+func checkWait(t *testing.T, r *routerServer, conn *pluginv1.RouterConnection, req *pluginv1.RequestDescriptor) *pluginv1.TargetStatus {
+	t.Helper()
+	resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+		Request:     req,
+		Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "wait:77"}},
+		Connections: []*pluginv1.RouterConnection{conn},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.GetStatuses()[0]
+}
+
+func TestCheckStatusWaitingMovieCompletesWithItsMainCopy(t *testing.T) {
+	f := newFake()
+	r, conn := newTestRouter(t, f)
+	f.titles[77] = map[string]any{"slots": []map[string]any{{"id": 1, "version_id": 7, "state": "missing"}}}
+	if st := checkWait(t, r, conn, movieRequest()); st.GetStatus() != statusQueued {
+		t.Fatalf("missing main copy: %v, want queued", st)
+	}
+	f.titles[77] = map[string]any{"slots": []map[string]any{{"id": 1, "version_id": 7, "state": "in_library"}}}
+	if st := checkWait(t, r, conn, movieRequest()); st.GetStatus() != statusCompleted {
+		t.Fatalf("main copy in library: %v, want completed", st)
+	}
+}
+
+func TestCheckStatusWaitingShowLooksAtRequestedSeasons(t *testing.T) {
+	f := newFake()
+	f.seasons = []map[string]any{
+		{"number": 0, "aired": 4, "in_library": 0},
+		{"number": 1, "aired": 10, "in_library": 10},
+		{"number": 2, "aired": 8, "in_library": 3},
+	}
+	r, conn := newTestRouter(t, f)
+	show := func(seasons ...int32) *pluginv1.RequestDescriptor {
+		return &pluginv1.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tvdb": "75692"}, Seasons: seasons}
+	}
+	if st := checkWait(t, r, conn, show(1)); st.GetStatus() != statusCompleted {
+		t.Fatalf("season 1 all aired episodes in: %v, want completed", st)
+	}
+	if st := checkWait(t, r, conn, show(1, 2)); st.GetStatus() != statusQueued {
+		t.Fatalf("season 2 short: %v, want queued", st)
+	}
+	if st := checkWait(t, r, conn, show()); st.GetStatus() != statusQueued {
+		t.Fatalf("whole show with season 2 short: %v, want queued", st)
+	}
+	f.seasons[2]["in_library"] = 8
+	if st := checkWait(t, r, conn, show()); st.GetStatus() != statusCompleted {
+		t.Fatalf("whole show, specials ignored: %v, want completed", st)
+	}
+}
+
+// Silo retries a submission whose Fulfill call errors, with backoff; failed
+// targets are final. An outage must take the retry path.
+func TestFulfillErrorsWhileHolyArrsIsDown(t *testing.T) {
+	f := newFake()
+	f.askStatus = http.StatusServiceUnavailable
+	r, conn := newTestRouter(t, f)
+	if resp, err := fulfillMovie(t, r, conn); err == nil {
+		t.Fatalf("503: resp = %v, want an error so Silo retries", resp)
+	}
+	srv := httptest.NewServer(f)
+	srv.Close()
+	conn.BaseUrl = srv.URL
+	if resp, err := fulfillMovie(t, r, conn); err == nil {
+		t.Fatalf("unreachable: resp = %v, want an error so Silo retries", resp)
+	}
+}
+
+func TestFulfillRefusalFailsTheTarget(t *testing.T) {
+	f := newFake()
+	f.askStatus = http.StatusBadRequest
+	r, conn := newTestRouter(t, f)
+	resp, err := fulfillMovie(t, r, conn)
+	if err != nil {
+		t.Fatalf("err = %v, want a failed target instead", err)
+	}
+	if tg := resp.GetTargets()[0]; tg.GetStatus() != statusFailed {
+		t.Fatalf("target = %v, want failed", tg)
 	}
 }
