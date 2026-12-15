@@ -259,3 +259,96 @@ func TestCheckStatusUnknownAskFails(t *testing.T) {
 		t.Fatalf("status = %v, want failed for a missing ask", st)
 	}
 }
+
+func connWith(t *testing.T, conn *pluginv1.RouterConnection, cfg map[string]any) *pluginv1.RouterConnection {
+	t.Helper()
+	s, err := structpb.NewStruct(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &pluginv1.RouterConnection{Id: conn.GetId(), BaseUrl: conn.GetBaseUrl(), ApiKey: conn.GetApiKey(), Config: s}
+}
+
+// Silo asks a router for 4K only when its connection config carries a 4K key
+// such as supports_4k, so the switch is what keeps 4K tiers from being sent.
+func TestManifestOffers4KSwitch(t *testing.T) {
+	m, err := publicmanifest.Load(manifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := m.GetCapabilities()[0].GetConfigSchema()[0]
+	var schema struct {
+		Properties map[string]struct {
+			Type string `json:"type"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal([]byte(cs.GetJsonSchema()), &schema); err != nil {
+		t.Fatal(err)
+	}
+	if schema.Properties["supports_4k"].Type != "boolean" {
+		t.Fatalf("json schema = %s, want a boolean supports_4k", cs.GetJsonSchema())
+	}
+	fields := map[string]*pluginv1.AdminFormField{}
+	for _, f := range cs.GetAdminForm().GetFields() {
+		fields[f.GetKey()] = f
+	}
+	sw := fields["supports_4k"]
+	if sw == nil || sw.GetControl() != pluginv1.AdminFormControl_ADMIN_FORM_CONTROL_SWITCH || sw.GetDefaultValue().GetBoolValue() || sw.GetDefaultValue() == nil {
+		t.Fatalf("supports_4k field = %v, want a switch that starts off", sw)
+	}
+	pick := fields["four_k_pick_rules_id"]
+	if pick == nil || len(pick.GetShowWhen()) != 1 || pick.GetShowWhen()[0].GetField() != "supports_4k" || pick.GetShowWhen()[0].GetEquals()[0] != "true" {
+		t.Fatalf("four_k_pick_rules_id show_when = %v, want shown only with supports_4k on", pick.GetShowWhen())
+	}
+}
+
+func TestFulfillRefuses4KWhenSwitchOff(t *testing.T) {
+	r, base := newTestRouter(t, newFake())
+	conn := connWith(t, base, map[string]any{"supports_4k": false, "four_k_pick_rules_id": "2"})
+	resp, _ := r.Fulfill(context.Background(), &pluginv1.FulfillRequest{Request: movieRequest(), Qualities: []*pluginv1.RequestedQuality{{Id: "1080p"}, {Id: "2160p", Is4K: true}}, Connections: []*pluginv1.RouterConnection{conn}})
+	hd, uhd := resp.GetTargets()[0], resp.GetTargets()[1]
+	if hd.GetStatus() != statusQueued {
+		t.Fatalf("1080p target = %v, want queued", hd)
+	}
+	if uhd.GetStatus() != statusFailed || uhd.GetExternalId() != "" {
+		t.Fatalf("2160p target = %v, want failed with no HolyArrs target", uhd)
+	}
+}
+
+func TestCheckStatusAddsNo4KVersionWhenSwitchOff(t *testing.T) {
+	f := newFake()
+	f.asks[5] = map[string]any{"id": 5, "state": "approved", "title_id": 42}
+	r, base := newTestRouter(t, f)
+	conn := connWith(t, base, map[string]any{"supports_4k": false, "four_k_pick_rules_id": "2"})
+	resp, _ := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+		Targets:     []*pluginv1.TargetRef{{Quality: "2160p", ConnectionId: "c1", ExternalId: "4k:5"}},
+		Connections: []*pluginv1.RouterConnection{conn},
+	})
+	if len(f.versions) != 0 {
+		t.Fatalf("versions = %v, want none with 4K switched off", f.versions)
+	}
+	if st := resp.GetStatuses()[0]; st.GetStatus() != statusFailed {
+		t.Fatalf("status = %v, want failed", st)
+	}
+}
+
+func TestFulfillTakes4KWhenSwitchOn(t *testing.T) {
+	r, base := newTestRouter(t, newFake())
+	conn := connWith(t, base, map[string]any{"supports_4k": true, "four_k_pick_rules_id": "2"})
+	resp, _ := r.Fulfill(context.Background(), &pluginv1.FulfillRequest{Request: movieRequest(), Qualities: []*pluginv1.RequestedQuality{{Id: "2160p", Is4K: true}}, Connections: []*pluginv1.RouterConnection{conn}})
+	if tg := resp.GetTargets()[0]; tg.GetStatus() != statusQueued || tg.GetExternalId() != "4k:5" {
+		t.Fatalf("2160p target = %v, want queued as 4k:5", tg)
+	}
+}
+
+func TestValidateWants4KPickRulesWhenSwitchOn(t *testing.T) {
+	r, base := newTestRouter(t, newFake())
+	resp, _ := r.Validate(context.Background(), &pluginv1.ValidateRequest{Connection: connWith(t, base, map[string]any{"supports_4k": true})})
+	if resp.GetFieldErrors()["four_k_pick_rules_id"] == "" {
+		t.Fatalf("field errors = %v, want one on four_k_pick_rules_id", resp.GetFieldErrors())
+	}
+	resp, _ = r.Validate(context.Background(), &pluginv1.ValidateRequest{Connection: connWith(t, base, map[string]any{"supports_4k": false})})
+	if len(resp.GetFieldErrors()) != 0 {
+		t.Fatalf("field errors = %v, want none with 4K off", resp.GetFieldErrors())
+	}
+}

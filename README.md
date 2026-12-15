@@ -16,13 +16,15 @@ Silo owns the request (who asked, approval, limits). HolyArrs owns everything af
 
 Declares `supports_seasons` and `reports_download_progress`. 4K series requests are turned away.
 
+4K is off unless the connection's **HolyArrs takes 4K requests** switch (`supports_4k`) is on. Silo reads that same key: with it off, Silo sends no 4K tier at all, so requests don't end up with a failed 4K target beside a finished HD copy. With it on, pick the HolyArrs pick rules for 4K movies.
+
 Target ids the host stores: `ask:<id>`, `title:<id>` (already in the Library), `4k:<ask id>`, `4k-title:<title id>`.
 
 ## Set up
 
 1. In HolyArrs: **Settings > API > API keys**, make a key with the **write** scope, as an owner who can manage the Library.
 2. Build: `make build-linux` (writes `dist/plugin-linux-amd64`).
-3. In Silo: upload the binary as a plugin, then add a request server of kind **HolyArrs** with the HolyArrs address (such as `http://holyarrs:6262`) and the key.
+3. In Silo: upload the binary as a plugin, then add a request server of kind **HolyArrs** with the HolyArrs address (such as `http://holyarrs:6262`) and the key. Leave **HolyArrs takes 4K requests** off unless you want 4K copies.
 4. Point the request routes at it.
 
 ## Develop

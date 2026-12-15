@@ -58,19 +58,32 @@ func defaultClientFactory(h *http.Client) clientFactory {
 
 // connConfig is the per-connection config saved in Silo's admin form.
 type connConfig struct {
+	// fourKOn is the "HolyArrs takes 4K requests" switch. Silo reads the same
+	// supports_4k key and sends no 4K tier while it is off.
+	fourKOn          bool
 	fourKPickRulesID int64
 }
+
+// takes4K says whether a 4K tier may become a 4K Version in HolyArrs.
+func (c connConfig) takes4K() bool { return c.fourKOn && c.fourKPickRulesID > 0 }
 
 func configOf(conn *pluginv1.RouterConnection) connConfig {
 	var cfg connConfig
 	if conn.GetConfig() == nil {
 		return cfg
 	}
-	switch v := conn.GetConfig().AsMap()["four_k_pick_rules_id"].(type) {
+	m := conn.GetConfig().AsMap()
+	switch v := m["four_k_pick_rules_id"].(type) {
 	case float64:
 		cfg.fourKPickRulesID = int64(v)
 	case string:
 		cfg.fourKPickRulesID, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	}
+	if on, ok := m["supports_4k"].(bool); ok {
+		cfg.fourKOn = on
+	} else {
+		// Saved before the switch existed: picked pick rules meant 4K was wanted.
+		cfg.fourKOn = cfg.fourKPickRulesID > 0
 	}
 	return cfg
 }
@@ -105,8 +118,14 @@ func (s *routerServer) ListConfigOptions(ctx context.Context, req *pluginv1.List
 func (s *routerServer) Validate(_ context.Context, req *pluginv1.ValidateRequest) (*pluginv1.ValidateResponse, error) {
 	resp := &pluginv1.ValidateResponse{FieldErrors: map[string]string{}}
 	if req.GetConnection().GetConfig() != nil {
-		if v, ok := req.GetConnection().GetConfig().AsMap()["four_k_pick_rules_id"]; ok && v != nil && v != "" && configOf(req.GetConnection()).fourKPickRulesID <= 0 {
-			resp.FieldErrors["four_k_pick_rules_id"] = "Pick a HolyArrs pick rule set, or leave it empty to turn 4K requests away."
+		cfg := configOf(req.GetConnection())
+		v, picked := req.GetConnection().GetConfig().AsMap()["four_k_pick_rules_id"]
+		picked = picked && v != nil && v != ""
+		switch {
+		case picked && cfg.fourKPickRulesID <= 0:
+			resp.FieldErrors["four_k_pick_rules_id"] = "Pick a HolyArrs pick rule set."
+		case cfg.fourKOn && !picked:
+			resp.FieldErrors["four_k_pick_rules_id"] = "Pick the HolyArrs pick rules for 4K movies, or switch 4K requests off."
 		}
 	}
 	if len(req.GetSiblings()) > 0 {
@@ -140,8 +159,8 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 			target.Status, target.Message = statusFailed, plainError(askErr)
 		case q.GetIs4K() && in.Kind != "movie":
 			target.Status, target.Message = statusFailed, "HolyArrs takes 4K requests for movies only."
-		case q.GetIs4K() && configOf(conn).fourKPickRulesID <= 0:
-			target.Status, target.Message = statusFailed, "4K requests are not set up for this HolyArrs server."
+		case q.GetIs4K() && !configOf(conn).takes4K():
+			target.Status, target.Message = statusFailed, "4K requests are switched off for this HolyArrs server."
 		case q.GetIs4K():
 			target.ExternalId = fourKRef(result)
 			target.Status, target.ExternalStatus = statusQueued, "4K asked"
@@ -229,6 +248,11 @@ func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatu
 
 // fourKStatus makes sure the title has a 4K Version, then reports its copy.
 func (s *routerServer) fourKStatus(ctx context.Context, c *holyarrs.Client, cfg connConfig, st *pluginv1.TargetStatus, titleID int64, downloads []holyarrs.Download) {
+	// A status check must never add a 4K Version the admin has switched off.
+	if !cfg.takes4K() {
+		st.Status, st.Message = statusFailed, "4K requests are switched off for this HolyArrs server."
+		return
+	}
 	title, err := c.Title(ctx, titleID)
 	if err != nil {
 		s.unreachable(st, err)
@@ -236,10 +260,6 @@ func (s *routerServer) fourKStatus(ctx context.Context, c *holyarrs.Client, cfg 
 	}
 	v := fourKVersion(title, cfg)
 	if v == nil {
-		if cfg.fourKPickRulesID <= 0 {
-			st.Status, st.Message = statusFailed, "4K requests are not set up for this HolyArrs server."
-			return
-		}
 		added, err := c.AddVersion(ctx, titleID, holyarrs.VersionInput{Label: fourKLabel, PickRulesID: cfg.fourKPickRulesID, KeepUpToDate: true})
 		if err != nil {
 			s.unreachable(st, err)
