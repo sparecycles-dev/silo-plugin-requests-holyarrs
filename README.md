@@ -22,17 +22,36 @@ Target ids the host stores: `ask:<id>`, `title:<id>` (already in the Library and
 
 When HolyArrs can't be reached or answers with a server error (such as the 503 it sends while starting), Fulfill returns an error, so Silo keeps the request approved and retries it with backoff. A refusal (4xx) is a failed target with HolyArrs' own words.
 
+## Network access
+
+The plugin makes HTTP calls only to the HolyArrs address saved on the Silo request server, sending that server's API key in the `X-Api-Key` header. It opens no listening ports and talks to no other service.
+
+| HolyArrs endpoint | Why |
+|---|---|
+| `GET /api/v1/health` | Test the connection |
+| `GET /api/v1/pick-rules` | Test the key's permissions; list pick rules for the 4K choice |
+| `POST /api/v1/asks`, `GET /api/v1/asks/{id}` | Ask for a title and follow the ask |
+| `GET /api/v1/titles/{id}`, `GET /api/v1/titles/{id}/seasons` | Check whether a title's copy, or a show's requested seasons, are on disk |
+| `POST /api/v1/titles/{id}/versions` | Add the 4K Version, only with 4K switched on |
+| `GET /api/v1/downloads/view` | Download progress |
+
 ## Set up
 
 1. In HolyArrs: **Settings > API > API keys**, make a key with the **write** scope, as an owner who can manage the Library.
-2. Build: `make build-linux` (writes `dist/plugin-linux-amd64`).
-3. In Silo: upload the binary as a plugin, then add a request server of kind **HolyArrs** with the HolyArrs address (such as `http://holyarrs:6262`) and the key. Leave **HolyArrs takes 4K requests** off unless you want 4K copies.
+2. In Silo: install the plugin, from the approved community catalog once it is listed there, or upload a binary from the [releases](https://github.com/sparecycles-dev/silo-plugin-requests-holyarrs/releases) (`plugin-<os>-<arch>`).
+3. Add a request server of kind **HolyArrs** with the HolyArrs address (such as `http://holyarrs:6262`) and the key. Leave **HolyArrs takes 4K requests** off unless you want 4K copies.
 4. Point the request routes at it.
+
+Tested with HolyArrs 1.4.1 and Silo request routing in Standard mode.
 
 ## Develop
 
-```sh
-make test
-make build        # local binary
-make build-linux  # the binary to upload to Silo
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and releasing.
+
+## Support
+
+Open an [issue](https://github.com/sparecycles-dev/silo-plugin-requests-holyarrs/issues). Report security problems privately; see [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE)

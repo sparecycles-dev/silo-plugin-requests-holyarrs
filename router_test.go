@@ -466,3 +466,25 @@ func TestFulfillRefusalFailsTheTarget(t *testing.T) {
 		t.Fatalf("target = %v, want failed", tg)
 	}
 }
+
+// The shared Silo release workflow builds these platforms; the manifest must
+// claim each one so a catalog install on any of them finds its binary.
+func TestManifestListsReleasedPlatformsAndSupport(t *testing.T) {
+	m, err := publicmanifest.Load(manifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := map[string]bool{}
+	for _, p := range m.GetSupportedPlatforms() {
+		have[p.GetOs()+"/"+p.GetArch()] = true
+	}
+	for _, want := range []string{"linux/amd64", "linux/arm64", "darwin/arm64", "freebsd/amd64", "freebsd/arm64"} {
+		if !have[want] {
+			t.Errorf("supported_platforms lacks %s", want)
+		}
+	}
+	p := m.GetPresentation()
+	if !strings.HasSuffix(p.GetSupportUrl(), "/issues") || p.GetChangelogUrl() == "" || p.GetHomepageUrl() == "" {
+		t.Errorf("presentation = %v, want support, changelog and homepage links", p)
+	}
+}
