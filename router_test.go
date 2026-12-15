@@ -667,3 +667,71 @@ func TestFulfillRetriesWhenAskAnswerIsEmpty(t *testing.T) {
 		t.Fatalf("resp = %v, want an error so Silo retries", resp)
 	}
 }
+
+// wording checks a target's step wording, and the SDK's limits on it.
+func wording(t *testing.T, st *pluginv1.TargetStatus, label, detailHas string) {
+	t.Helper()
+	w := st.GetWording()
+	if st.GetStatus() != statusQueued || w.GetLabel() != label || !strings.Contains(w.GetDetail(), detailHas) {
+		t.Fatalf("status %s wording %q / %q, want queued with %q and a detail with %q", st.GetStatus(), w.GetLabel(), w.GetDetail(), label, detailHas)
+	}
+	if len(w.GetLabel()) > 24 || len(w.GetDetail()) > 140 {
+		t.Fatalf("wording %q / %q breaks the SDK limits (24 / 140)", w.GetLabel(), w.GetDetail())
+	}
+}
+
+// HolyArrs holds an unreleased movie until its release gate opens; the
+// request's step should say so, with the date, not "Searching".
+func TestCheckStatusWaitingMovieNotOutYetSaysWhen(t *testing.T) {
+	f := newFake()
+	f.titles[77] = map[string]any{
+		"slots":         []map[string]any{{"id": 1, "version_id": 7, "state": "not_out_yet"}},
+		"gate_opens_at": "2026-12-18T00:00:00Z",
+	}
+	r, conn := newTestRouter(t, f)
+	wording(t, checkWait(t, r, conn, movieRequest()), "Not out yet", "December 18, 2026")
+}
+
+func TestCheckStatusWaitingMovieOutSaysWaitingForCopy(t *testing.T) {
+	f := newFake()
+	f.titles[77] = map[string]any{"slots": []map[string]any{{"id": 1, "version_id": 7, "state": "wanted"}}}
+	r, conn := newTestRouter(t, f)
+	wording(t, checkWait(t, r, conn, movieRequest()), "Waiting for the copy", "HolyArrs")
+}
+
+func TestCheckStatusWaitingShowNotAiredSaysWhen(t *testing.T) {
+	f := newFake()
+	first := episode(3, 1, false, false, 0)
+	first["air_date"] = time.Now().AddDate(0, 1, 0).Truncate(24 * time.Hour).Format(time.RFC3339)
+	later := episode(3, 2, false, false, 0)
+	later["air_date"] = time.Now().AddDate(0, 2, 0).Format(time.RFC3339)
+	f.episodes = []map[string]any{later, first}
+	r, conn := newTestRouter(t, f)
+	want, _ := time.Parse(time.RFC3339, first["air_date"].(string))
+	wording(t, checkWait(t, r, conn, show(3)), "Not out yet", want.UTC().Format("January 2, 2006"))
+}
+
+func TestCheckStatusWaitingShowAiredMissingSaysWaitingForEpisodes(t *testing.T) {
+	f := newFake()
+	f.episodes = []map[string]any{episode(1, 1, true, true, 0), episode(1, 2, true, false, 0)}
+	r, conn := newTestRouter(t, f)
+	wording(t, checkWait(t, r, conn, show(1)), "Waiting for episodes", "HolyArrs")
+}
+
+// A new ask for an unreleased movie is approved at once, and HolyArrs holds
+// it until the release gate opens: that is not searching either.
+func TestCheckStatusApprovedAskForUnreleasedMovieSaysNotOutYet(t *testing.T) {
+	f := newFake()
+	f.asks[5] = map[string]any{"id": 5, "state": "approved", "title_id": 42}
+	f.titles[42] = map[string]any{
+		"slots":         []map[string]any{{"id": 1, "version_id": 42, "state": "not_out_yet"}},
+		"gate_opens_at": "2027-03-05T00:00:00Z",
+	}
+	r, conn := newTestRouter(t, f)
+	resp, _ := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+		Request:     movieRequest(),
+		Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "ask:5"}},
+		Connections: []*pluginv1.RouterConnection{conn},
+	})
+	wording(t, resp.GetStatuses()[0], "Not out yet", "March 5, 2027")
+}

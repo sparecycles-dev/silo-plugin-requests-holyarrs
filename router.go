@@ -233,6 +233,16 @@ func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatu
 			st.ExternalStatus = ask.State
 			st.Status, st.Wording = askStatus(ask)
 			if st.Status == statusQueued && ask.TitleID > 0 {
+				// An approved ask for a movie HolyArrs holds until its release
+				// is waiting, not searching. A failed read keeps the default
+				// wording; the status already stands.
+				if ask.State == "approved" && req.GetRequest().GetMediaType() == "movie" {
+					if title, err := c.Title(ctx, ask.TitleID); err == nil {
+						if w := movieWaitWording(title); w.GetLabel() == "Not out yet" {
+							st.Wording = w
+						}
+					}
+				}
 				s.withProgress(st, downloads, ask.TitleID, "")
 			}
 		case ref4K, ref4KTitle:
@@ -303,22 +313,45 @@ func (s *routerServer) waitStatus(ctx context.Context, c *holyarrs.Client, req *
 		return
 	}
 	var ready bool
+	var wording *pluginv1.RequestStatusWording
 	if req.GetMediaType() == "series" {
 		eps, err := c.Episodes(ctx, titleID)
 		if err != nil {
 			s.unreachable(st, err)
 			return
 		}
-		ready = episodesReady(eps, mainVersionID(title), req.GetSeasons(), time.Now())
+		sum := summarizeEpisodes(eps, mainVersionID(title), req.GetSeasons(), time.Now())
+		ready, wording = sum.ready(), sum.wording()
 	} else {
-		ready = mainCopyReady(title)
+		ready, wording = mainCopyReady(title), movieWaitWording(title)
 	}
 	if ready {
 		st.Status, st.ExternalStatus = statusCompleted, "in library"
 		return
 	}
-	st.Status, st.ExternalStatus = statusQueued, "waiting for the copy"
+	// The manifest's queued wording says HolyArrs is searching; a title it
+	// already has is waiting for a release or a file instead.
+	st.Status, st.ExternalStatus, st.Wording = statusQueued, "waiting for the copy", wording
 	s.withProgress(st, downloads, titleID, "")
+}
+
+// waitDate words a date for a step detail. HolyArrs keeps dates in UTC.
+func waitDate(t time.Time) string { return t.UTC().Format("January 2, 2006") }
+
+// movieWaitWording says why a movie HolyArrs has is not in yet.
+func movieWaitWording(t holyarrs.Title) *pluginv1.RequestStatusWording {
+	main := mainVersionID(t)
+	for _, slot := range t.Slots {
+		if main == 0 || slot.VersionID != main || slot.State != "not_out_yet" {
+			continue
+		}
+		detail := "HolyArrs gets it once it's out."
+		if t.GateOpensAt != nil {
+			detail = "HolyArrs gets it once it's out, from " + waitDate(*t.GateOpensAt) + "."
+		}
+		return &pluginv1.RequestStatusWording{Label: "Not out yet", Detail: detail}
+	}
+	return &pluginv1.RequestStatusWording{Label: "Waiting for the copy", Detail: "HolyArrs has the title and is getting the file."}
 }
 
 func mainVersionID(t holyarrs.Title) int64 {
@@ -348,12 +381,37 @@ func mainCopyReady(t holyarrs.Title) bool {
 // season still to air from holding back one that is done. Seasons are TMDB's,
 // as Silo names them; none named means the whole show without specials.
 func episodesReady(eps []holyarrs.Episode, mainID int64, wanted []int32, now time.Time) bool {
+	return summarizeEpisodes(eps, mainID, wanted, now).ready()
+}
+
+// episodeSummary counts the wanted, non-dropped episodes of a show.
+type episodeSummary struct {
+	aired, in int
+	nextAir   *time.Time // earliest air date still to come, when none has aired
+}
+
+func (s episodeSummary) ready() bool { return s.aired > 0 && s.aired == s.in }
+
+// wording says why a show HolyArrs has is not in yet.
+func (s episodeSummary) wording() *pluginv1.RequestStatusWording {
+	if s.aired > 0 {
+		return &pluginv1.RequestStatusWording{Label: "Waiting for episodes", Detail: "HolyArrs has the show and is getting the aired episodes."}
+	}
+	detail := "HolyArrs gets it once it airs."
+	if s.nextAir != nil {
+		detail = "HolyArrs gets it once it airs, from " + waitDate(*s.nextAir) + "."
+	}
+	return &pluginv1.RequestStatusWording{Label: "Not out yet", Detail: detail}
+}
+
+func summarizeEpisodes(eps []holyarrs.Episode, mainID int64, wanted []int32, now time.Time) episodeSummary {
 	want := map[int]bool{}
 	for _, n := range wanted {
 		want[int(n)] = true
 	}
 	whole := len(want) == 0
-	aired, ready := 0, 0
+	var sum episodeSummary
+	var next *time.Time
 	for _, e := range eps {
 		season := e.Season
 		if e.TMDBSeason != nil {
@@ -362,15 +420,24 @@ func episodesReady(eps []holyarrs.Episode, mainID int64, wanted []int32, now tim
 		if whole && season <= 0 || !whole && !want[season] {
 			continue
 		}
-		if e.Dropped || e.AirDate == nil || e.AirDate.After(now) {
+		if e.Dropped || e.AirDate == nil {
 			continue
 		}
-		aired++
+		if e.AirDate.After(now) {
+			if next == nil || e.AirDate.Before(*next) {
+				next = e.AirDate
+			}
+			continue
+		}
+		sum.aired++
 		if mainCopyIn(e, mainID) {
-			ready++
+			sum.in++
 		}
 	}
-	return aired > 0 && aired == ready
+	if sum.aired == 0 {
+		sum.nextAir = next
+	}
+	return sum
 }
 
 // mainCopyIn counts a copy HolyArrs is upgrading as in, as HolyArrs does.

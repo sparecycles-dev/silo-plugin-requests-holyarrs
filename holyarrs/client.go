@@ -200,6 +200,9 @@ type Title struct {
 	Name     string    `json:"name"`
 	Versions []Version `json:"versions"`
 	Slots    []Slot    `json:"slots"`
+	// GateOpensAt is when HolyArrs starts getting a movie that isn't out
+	// yet: its release gate (cinema, digital or physical date plus any delay).
+	GateOpensAt *time.Time `json:"gate_opens_at"`
 }
 
 // Title reads one title.

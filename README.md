@@ -10,7 +10,7 @@ Silo owns the request (who asked, approval, limits). HolyArrs owns everything af
 |---|---|
 | Fulfill (HD) | `POST /api/v1/asks` with the TMDB/TVDB/IMDb id and only the requested seasons |
 | Fulfill (4K movie) | Rides on the same ask; once it has a title, adds a **4K** Version with the pick rules chosen in Silo |
-| CheckStatus | Ask state (`asked`, `approved`, `available`, `turned_down`), plus download progress from `/api/v1/downloads/view` |
+| CheckStatus | Ask state (`asked`, `approved`, `available`, `turned_down`), plus download progress from `/api/v1/downloads/view`. While a title HolyArrs has waits, the request's step says why: **Not out yet** (with the date HolyArrs starts getting it), **Waiting for the copy** or **Waiting for episodes**, in place of "Searching" |
 | ListConfigOptions | HolyArrs movie pick rules, for the 4K choice |
 | TestConnection | `/api/v1/health` and `/api/v1/pick-rules` with the key |
 
