@@ -18,20 +18,20 @@ Declares `supports_seasons` and `reports_download_progress`. 4K series requests 
 
 4K is off unless the connection's **HolyArrs takes 4K requests** switch (`supports_4k`) is on. Silo reads that same key: with it off, Silo sends no 4K tier at all, so requests don't end up with a failed 4K target beside a finished HD copy. With it on, pick the HolyArrs pick rules for 4K movies.
 
-Target ids the host stores: `ask:<id>`, `title:<id>` (already in the Library and ready), `wait:<title id>` (in the Library, the asked-for copy not on disk yet: done once the movie's main copy, or every aired episode of the requested seasons, is), `4k:<ask id>`, `4k-title:<title id>`.
+Target ids the host stores: `ask:<id>`, `title:<id>` (already in the Library and ready), `wait:<title id>` (in the Library, the asked-for copy not on disk yet: done once the movie's main copy, or every aired episode of the requested seasons, has a file), `4k:<ask id>`, `4k-title:<title id>`.
 
 When HolyArrs can't be reached or answers with a server error (such as the 503 it sends while starting), Fulfill returns an error, so Silo keeps the request approved and retries it with backoff. A refusal (4xx) is a failed target with HolyArrs' own words.
 
 ## Network access
 
-The plugin makes HTTP calls only to the HolyArrs address saved on the Silo request server, sending that server's API key in the `X-Api-Key` header. It opens no listening ports and talks to no other service.
+The plugin makes HTTP calls only to the HolyArrs address saved on the Silo request server, sending that server's API key in the `X-Api-Key` header, and talks to no other service. Like every Silo plugin, it listens only on the local socket the Silo host uses to talk to it; it opens no network-facing ports.
 
 | HolyArrs endpoint | Why |
 |---|---|
 | `GET /api/v1/health` | Test the connection |
 | `GET /api/v1/pick-rules` | Test the key's permissions; list pick rules for the 4K choice |
 | `POST /api/v1/asks`, `GET /api/v1/asks/{id}` | Ask for a title and follow the ask |
-| `GET /api/v1/titles/{id}`, `GET /api/v1/titles/{id}/seasons` | Check whether a title's copy, or a show's requested seasons, are on disk |
+| `GET /api/v1/titles/{id}`, `GET /api/v1/titles/{id}/episodes` | Check whether a title's copy, or every aired episode of a show's requested seasons, is on disk |
 | `POST /api/v1/titles/{id}/versions` | Add the 4K Version, only with 4K switched on |
 | `GET /api/v1/downloads/view` | Download progress |
 
@@ -43,6 +43,8 @@ The plugin makes HTTP calls only to the HolyArrs address saved on the Silo reque
 4. Point the request routes at it.
 
 Tested with HolyArrs 1.4.1 and Silo request routing in Standard mode.
+
+Seasons: Silo names requested seasons in TMDB's order, and the ask passes those numbers to HolyArrs as they are. The ready check matches episodes by their TMDB season, so it is right for a show HolyArrs keeps in another order (an episode group), but the ask itself is only right when HolyArrs uses TMDB's order for the show, which is its default.
 
 ## Develop
 

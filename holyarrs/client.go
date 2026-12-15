@@ -51,11 +51,15 @@ func (e *Error) Error() string {
 // ErrUnreachable wraps a failure to get any answer from HolyArrs.
 var ErrUnreachable = errors.New("HolyArrs could not be reached")
 
+// ErrBadAnswer wraps a 2xx answer whose body is not the JSON asked for, such
+// as a proxy's page or a cut-off body. HolyArrs may still have done the work.
+var ErrBadAnswer = errors.New("HolyArrs answered with something that is not JSON")
+
 // Temporary says whether err is an outage worth trying again later: no
-// answer at all, or a server error such as the 503 HolyArrs sends while it
-// starts. A refusal (4xx) is not.
+// answer at all, an answer that could not be read, or a server error such
+// as the 503 HolyArrs sends while it starts. A refusal (4xx) is not.
 func Temporary(err error) bool {
-	if errors.Is(err, ErrUnreachable) {
+	if errors.Is(err, ErrUnreachable) || errors.Is(err, ErrBadAnswer) {
 		return true
 	}
 	s := StatusOf(err)
@@ -107,7 +111,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		return nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("HolyArrs answered with something that is not JSON: %w", err)
+		return fmt.Errorf("%w: %v", ErrBadAnswer, err)
 	}
 	return nil
 }
@@ -151,6 +155,11 @@ type AskResult struct {
 func (c *Client) CreateAsk(ctx context.Context, in AskInput) (AskResult, error) {
 	var out AskResult
 	err := c.do(ctx, http.MethodPost, "/asks", in, &out)
+	if err == nil && out.Ask == nil && !out.Ready && out.TitleID == 0 {
+		// A 2xx naming no ask and no title (an empty body from a proxy, say)
+		// says nothing; the ask may still exist, so it is worth another try.
+		return out, fmt.Errorf("%w: the answer names no ask or title", ErrBadAnswer)
+	}
 	if StatusOf(err) == http.StatusConflict {
 		var he *Error
 		errors.As(err, &he)
@@ -200,20 +209,32 @@ func (c *Client) Title(ctx context.Context, id int64) (Title, error) {
 	return out, err
 }
 
-// Season is the part of a GET /titles/{id}/seasons row the router reads.
-type Season struct {
-	Number    int `json:"number"`
-	Aired     int `json:"aired"`
-	InLibrary int `json:"in_library"` // aired or not, episodes with a file in the main Version
+// Episode is the part of a GET /titles/{id}/episodes row the router reads.
+type Episode struct {
+	Season  int        `json:"season"` // in HolyArrs' order for the show
+	Episode int        `json:"episode"`
+	AirDate *time.Time `json:"air_date"`
+	// TMDBSeason is the TMDB season when HolyArrs keeps the show in another
+	// order (an episode group); nil when Season already is TMDB's.
+	TMDBSeason *int          `json:"tmdb_season"`
+	Dropped    bool          `json:"dropped"` // left out of the show; HolyArrs doesn't wait for it
+	Slots      []EpisodeSlot `json:"slots"`
 }
 
-// Seasons lists a show's seasons with their episode counts.
-func (c *Client) Seasons(ctx context.Context, titleID int64) ([]Season, error) {
+// EpisodeSlot is one Version's copy of an episode.
+type EpisodeSlot struct {
+	VersionID int64  `json:"version_id"`
+	State     string `json:"state"`
+	FileID    *int64 `json:"file_id"`
+}
+
+// Episodes lists a show's episodes with their copies.
+func (c *Client) Episodes(ctx context.Context, titleID int64) ([]Episode, error) {
 	var out struct {
-		Seasons []Season `json:"seasons"`
+		Episodes []Episode `json:"episodes"`
 	}
-	err := c.do(ctx, http.MethodGet, "/titles/"+strconv.FormatInt(titleID, 10)+"/seasons", nil, &out)
-	return out.Seasons, err
+	err := c.do(ctx, http.MethodGet, "/titles/"+strconv.FormatInt(titleID, 10)+"/episodes", nil, &out)
+	return out.Episodes, err
 }
 
 // VersionInput is the body of POST /titles/{id}/versions.

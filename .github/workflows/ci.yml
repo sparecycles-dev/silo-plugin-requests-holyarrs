@@ -26,9 +26,11 @@ jobs:
           go env -w GONOSUMDB=github.com/Silo-Server/*,github.com/Silo-Community/*
 
       - name: Reject committed local SDK replaces
+        # go mod edit reads every replace form: one line or a block, with an
+        # absolute or relative path.
         run: |
-          if grep -Eq '^replace github.com/Silo-Server/silo-plugin-sdk => /' go.mod; then
-            echo "go.mod contains a machine-local silo-plugin-sdk replace."
+          if go mod edit -json | jq -e '[.Replace[]? | select(.Old.Path == "github.com/Silo-Server/silo-plugin-sdk" and (.New.Path | test("^[./]")))] | length > 0' >/dev/null; then
+            echo "go.mod replaces silo-plugin-sdk with a local path."
             exit 1
           fi
 

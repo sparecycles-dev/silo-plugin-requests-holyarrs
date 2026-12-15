@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -20,10 +21,13 @@ type fakeHolyArrs struct {
 	mu        sync.Mutex
 	asks      map[int64]map[string]any
 	asked     []map[string]any
-	conflict  bool // POST /asks answers 409: already in the Library
-	notReady  bool // with conflict: HolyArrs has the title but not the requested copy yet
-	askStatus int  // when set, POST /asks answers with this status instead
-	seasons   []map[string]any
+	conflict  bool   // POST /asks answers 409: already in the Library
+	notReady  bool   // with conflict: HolyArrs has the title but not the requested copy yet
+	askStatus int    // when set, POST /asks answers with this status instead
+	askRaw    string // when set, POST /asks answers 200 with this raw body
+	askEmpty  bool   // POST /asks answers 200 with no body at all
+	ownedOn   string // POST /asks answers 409: owned on this media server, no HolyArrs title
+	episodes  []map[string]any
 	titles    map[int64]map[string]any
 	versions  []map[string]any
 	downloads []map[string]any
@@ -59,6 +63,19 @@ func (f *fakeHolyArrs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.asked = append(f.asked, body)
+		if f.ownedOn != "" {
+			write(409, map[string]any{"error": "already on " + f.ownedOn, "ready": true, "server": f.ownedOn})
+			return
+		}
+		if f.askEmpty {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if f.askRaw != "" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(f.askRaw))
+			return
+		}
 		if f.askStatus != 0 {
 			write(f.askStatus, map[string]any{"error": "HolyArrs is starting"})
 			return
@@ -89,8 +106,8 @@ func (f *fakeHolyArrs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			t[k] = v
 		}
 		write(200, t)
-	case r.URL.Path == "/api/v1/titles/77/seasons":
-		write(200, map[string]any{"seasons": f.seasons})
+	case r.URL.Path == "/api/v1/titles/77/episodes":
+		write(200, map[string]any{"episodes": f.episodes})
 	case r.URL.Path == "/api/v1/titles/77":
 		t := map[string]any{"id": 77, "versions": []map[string]any{{"id": 7, "label": "Main", "main": true}}}
 		for k, v := range f.titles[77] {
@@ -411,32 +428,6 @@ func TestCheckStatusWaitingMovieCompletesWithItsMainCopy(t *testing.T) {
 	}
 }
 
-func TestCheckStatusWaitingShowLooksAtRequestedSeasons(t *testing.T) {
-	f := newFake()
-	f.seasons = []map[string]any{
-		{"number": 0, "aired": 4, "in_library": 0},
-		{"number": 1, "aired": 10, "in_library": 10},
-		{"number": 2, "aired": 8, "in_library": 3},
-	}
-	r, conn := newTestRouter(t, f)
-	show := func(seasons ...int32) *pluginv1.RequestDescriptor {
-		return &pluginv1.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tvdb": "75692"}, Seasons: seasons}
-	}
-	if st := checkWait(t, r, conn, show(1)); st.GetStatus() != statusCompleted {
-		t.Fatalf("season 1 all aired episodes in: %v, want completed", st)
-	}
-	if st := checkWait(t, r, conn, show(1, 2)); st.GetStatus() != statusQueued {
-		t.Fatalf("season 2 short: %v, want queued", st)
-	}
-	if st := checkWait(t, r, conn, show()); st.GetStatus() != statusQueued {
-		t.Fatalf("whole show with season 2 short: %v, want queued", st)
-	}
-	f.seasons[2]["in_library"] = 8
-	if st := checkWait(t, r, conn, show()); st.GetStatus() != statusCompleted {
-		t.Fatalf("whole show, specials ignored: %v, want completed", st)
-	}
-}
-
 // Silo retries a submission whose Fulfill call errors, with backoff; failed
 // targets are final. An outage must take the retry path.
 func TestFulfillErrorsWhileHolyArrsIsDown(t *testing.T) {
@@ -486,5 +477,193 @@ func TestManifestListsReleasedPlatformsAndSupport(t *testing.T) {
 	p := m.GetPresentation()
 	if !strings.HasSuffix(p.GetSupportUrl(), "/issues") || p.GetChangelogUrl() == "" || p.GetHomepageUrl() == "" {
 		t.Errorf("presentation = %v, want support, changelog and homepage links", p)
+	}
+}
+
+// episode builds a fake HolyArrs episode row; withFile puts a file in the
+// main Version (id 7), and tmdbSeason is set when HolyArrs uses its own order.
+func episode(season, number int, aired, withFile bool, tmdbSeason int) map[string]any {
+	day := time.Now().AddDate(0, 0, -10)
+	if !aired {
+		day = time.Now().AddDate(0, 0, 10)
+	}
+	slot := map[string]any{"id": season*100 + number, "version_id": 7, "state": "missing"}
+	if withFile {
+		slot["state"], slot["file_id"] = "in_library", 900+season*100+number
+	}
+	e := map[string]any{"id": season*100 + number, "season": season, "episode": number, "air_date": day.Format(time.RFC3339), "slots": []map[string]any{slot}}
+	if tmdbSeason > 0 {
+		e["tmdb_season"] = tmdbSeason
+	}
+	return e
+}
+
+func show(seasons ...int32) *pluginv1.RequestDescriptor {
+	return &pluginv1.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tvdb": "75692"}, Seasons: seasons}
+}
+
+// A file for an episode that hasn't aired must not stand in for a missing
+// aired one, and specials don't count toward the whole show.
+func TestCheckStatusWaitingShowNeedsEveryAiredEpisode(t *testing.T) {
+	f := newFake()
+	f.episodes = []map[string]any{
+		episode(0, 1, true, false, 0),
+		episode(1, 1, true, true, 0),
+		episode(1, 2, true, false, 0),
+		episode(1, 3, false, true, 0),
+		episode(2, 1, true, true, 0),
+	}
+	r, conn := newTestRouter(t, f)
+	if st := checkWait(t, r, conn, show(1)); st.GetStatus() != statusQueued {
+		t.Fatalf("season 1 with an aired episode missing: %v, want queued", st)
+	}
+	if st := checkWait(t, r, conn, show(2)); st.GetStatus() != statusCompleted {
+		t.Fatalf("season 2 complete: %v, want completed", st)
+	}
+	f.episodes[2] = episode(1, 2, true, true, 0)
+	if st := checkWait(t, r, conn, show()); st.GetStatus() != statusCompleted {
+		t.Fatalf("whole show, specials left out: %v, want completed", st)
+	}
+	if st := checkWait(t, r, conn, show(3)); st.GetStatus() != statusQueued {
+		t.Fatalf("season HolyArrs doesn't list: %v, want queued", st)
+	}
+}
+
+// Silo names seasons in TMDB order; a show HolyArrs keeps in another order
+// carries tmdb_season on each episode.
+func TestCheckStatusWaitingShowMatchesTMDBSeasons(t *testing.T) {
+	f := newFake()
+	f.episodes = []map[string]any{
+		episode(1, 1, true, true, 1),
+		episode(2, 1, true, false, 1),
+	}
+	r, conn := newTestRouter(t, f)
+	if st := checkWait(t, r, conn, show(1)); st.GetStatus() != statusQueued {
+		t.Fatalf("TMDB season 1 split over HolyArrs seasons 1 and 2, half missing: %v, want queued", st)
+	}
+}
+
+func TestCheckStatusFailsTargetOfDeletedServer(t *testing.T) {
+	f := newFake()
+	f.asks[5] = map[string]any{"id": 5, "state": "available", "title_id": 42}
+	r, conn := newTestRouter(t, f)
+	other := connWith(t, conn, map[string]any{})
+	other.Id = "c2"
+	resp, _ := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+		Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "ask:5"}},
+		Connections: []*pluginv1.RouterConnection{other},
+	})
+	if st := resp.GetStatuses()[0]; st.GetStatus() != statusFailed {
+		t.Fatalf("status = %v, want failed: its server is gone, another server's ask 5 is unrelated", st)
+	}
+}
+
+// HolyArrs answers 409 ready with no title when a library it counts as owned
+// on another media server has the movie: there is no HolyArrs title to add a
+// 4K Version to.
+func TestFulfill4KOfTitleOwnedElsewhereFails(t *testing.T) {
+	f := newFake()
+	f.ownedOn = "Plex"
+	r, base := newTestRouter(t, f)
+	conn := connWith(t, base, map[string]any{"supports_4k": true, "four_k_pick_rules_id": "2"})
+	resp, err := r.Fulfill(context.Background(), &pluginv1.FulfillRequest{Request: movieRequest(), Qualities: []*pluginv1.RequestedQuality{{Id: "2160p", Is4K: true}}, Connections: []*pluginv1.RouterConnection{conn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tg := resp.GetTargets()[0]; tg.GetStatus() != statusFailed || tg.GetExternalId() != "" {
+		t.Fatalf("4K target = %v, want failed with no HolyArrs target", tg)
+	}
+}
+
+// A 2xx whose body isn't JSON (a proxy page, a cut-off answer) may still
+// have created the ask, so Silo should try again rather than fail it.
+func TestFulfillRetriesWhenAskAnswerIsNotJSON(t *testing.T) {
+	f := newFake()
+	f.askRaw = "<html>proxy</html>"
+	r, conn := newTestRouter(t, f)
+	if resp, err := fulfillMovie(t, r, conn); err == nil {
+		t.Fatalf("resp = %v, want an error so Silo retries", resp)
+	}
+}
+
+func TestCheckStatusReadsEachServersDownloads(t *testing.T) {
+	a, b := newFake(), newFake()
+	for _, f := range []*fakeHolyArrs{a, b} {
+		f.asks[5] = map[string]any{"id": 5, "state": "approved", "title_id": 42}
+	}
+	b.downloads = []map[string]any{{"id": 1, "active": true, "title_id": 42, "version": "Main", "phase": "downloading", "progress": 0.5, "size": 1000}}
+	r, connA := newTestRouter(t, a)
+	srvB := httptest.NewServer(b)
+	t.Cleanup(srvB.Close)
+	connB := &pluginv1.RouterConnection{Id: "c2", BaseUrl: srvB.URL, ApiKey: "hak_test"}
+	resp, _ := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+		Targets: []*pluginv1.TargetRef{
+			{Quality: "1080p", ConnectionId: "c1", ExternalId: "ask:5"},
+			{Quality: "1080p", ConnectionId: "c2", ExternalId: "ask:5"},
+		},
+		Connections: []*pluginv1.RouterConnection{connA, connB},
+	})
+	if st := resp.GetStatuses()[0]; st.GetStatus() != statusQueued {
+		t.Errorf("server A target = %v, want queued: A has no downloads", st)
+	}
+	if st := resp.GetStatuses()[1]; st.GetStatus() != statusDownloading {
+		t.Errorf("server B target = %v, want downloading from B's own view", st)
+	}
+}
+
+// HolyArrs calls named seasons ready when they have aired episodes and all
+// of those are in; a season still to air doesn't hold back one that's done.
+func TestCheckStatusWaitingShowReadyAcrossNamedSeasons(t *testing.T) {
+	f := newFake()
+	f.episodes = []map[string]any{
+		episode(1, 1, true, true, 0),
+		episode(1, 2, true, true, 0),
+		episode(2, 1, false, false, 0),
+	}
+	r, conn := newTestRouter(t, f)
+	if st := checkWait(t, r, conn, show(1, 2)); st.GetStatus() != statusCompleted {
+		t.Fatalf("season 1 in, season 2 not aired: %v, want completed", st)
+	}
+	if st := checkWait(t, r, conn, show(2)); st.GetStatus() != statusQueued {
+		t.Fatalf("only an unaired season: %v, want queued", st)
+	}
+}
+
+// HolyArrs leaves dropped episodes out and counts a copy it is upgrading
+// (better_wanted) as in.
+func TestCheckStatusWaitingShowSkipsDroppedAndCountsUpgrades(t *testing.T) {
+	f := newFake()
+	dropped := episode(1, 2, true, false, 0)
+	dropped["dropped"] = true
+	upgrading := episode(1, 3, true, true, 0)
+	upgrading["slots"].([]map[string]any)[0]["state"] = "better_wanted"
+	f.episodes = []map[string]any{episode(1, 1, true, true, 0), dropped, upgrading}
+	r, conn := newTestRouter(t, f)
+	if st := checkWait(t, r, conn, show(1)); st.GetStatus() != statusCompleted {
+		t.Fatalf("status = %v, want completed", st)
+	}
+}
+
+// Silo sends a target with no connection id with all of the plugin's
+// connections, for the plugin to pick one.
+func TestCheckStatusPicksServerForTargetWithoutConnection(t *testing.T) {
+	f := newFake()
+	f.asks[5] = map[string]any{"id": 5, "state": "available", "title_id": 42}
+	r, conn := newTestRouter(t, f)
+	resp, _ := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+		Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ExternalId: "ask:5"}},
+		Connections: []*pluginv1.RouterConnection{conn},
+	})
+	if st := resp.GetStatuses()[0]; st.GetStatus() != statusCompleted {
+		t.Fatalf("status = %v, want completed from the only server", st)
+	}
+}
+
+func TestFulfillRetriesWhenAskAnswerIsEmpty(t *testing.T) {
+	f := newFake()
+	f.askEmpty = true
+	r, conn := newTestRouter(t, f)
+	if resp, err := fulfillMovie(t, r, conn); err == nil {
+		t.Fatalf("resp = %v, want an error so Silo retries", resp)
 	}
 }

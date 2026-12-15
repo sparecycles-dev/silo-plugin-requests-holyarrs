@@ -168,6 +168,8 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 			target.Status, target.Message = statusFailed, "HolyArrs takes 4K requests for movies only."
 		case q.GetIs4K() && !configOf(conn).takes4K():
 			target.Status, target.Message = statusFailed, "4K requests are switched off for this HolyArrs server."
+		case q.GetIs4K() && result.Ask == nil && result.TitleID <= 0:
+			target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
 		case q.GetIs4K():
 			target.ExternalId = fourKRef(result)
 			target.Status, target.ExternalStatus = statusQueued, "4K asked"
@@ -194,8 +196,9 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 
 func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusRequest) (*pluginv1.CheckStatusResponse, error) {
 	resp := &pluginv1.CheckStatusResponse{}
-	var downloads []holyarrs.Download
-	var downloadsRead bool
+	// Each server's downloads view is read once, and only matched against
+	// that server's own titles: title ids mean nothing across servers.
+	downloadsOf := map[string][]holyarrs.Download{}
 	for _, t := range req.GetTargets() {
 		conn := connectionByID(req.GetConnections(), t.GetConnectionId())
 		st := &pluginv1.TargetStatus{Quality: t.GetQuality(), ConnectionId: t.GetConnectionId()}
@@ -210,11 +213,11 @@ func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatu
 			st.Status, st.Message = statusFailed, "unknown HolyArrs target"
 			continue
 		}
-		if !downloadsRead {
-			downloadsRead = true
-			if d, err := c.Downloads(ctx); err == nil {
-				downloads = d
-			}
+		downloads, read := downloadsOf[conn.GetId()]
+		if !read {
+			// A failed read leaves progress out; the statuses still stand.
+			downloads, _ = c.Downloads(ctx)
+			downloadsOf[conn.GetId()] = downloads
 		}
 		switch kind {
 		case refTitle:
@@ -294,20 +297,20 @@ func (s *routerServer) fourKStatus(ctx context.Context, c *holyarrs.Client, cfg 
 // asked-for copy on disk. It is done once that copy is, judged the way
 // HolyArrs judges an ask ready.
 func (s *routerServer) waitStatus(ctx context.Context, c *holyarrs.Client, req *pluginv1.RequestDescriptor, st *pluginv1.TargetStatus, titleID int64, downloads []holyarrs.Download) {
+	title, err := c.Title(ctx, titleID)
+	if err != nil {
+		s.unreachable(st, err)
+		return
+	}
 	var ready bool
 	if req.GetMediaType() == "series" {
-		seasons, err := c.Seasons(ctx, titleID)
+		eps, err := c.Episodes(ctx, titleID)
 		if err != nil {
 			s.unreachable(st, err)
 			return
 		}
-		ready = seasonsReady(seasons, req.GetSeasons())
+		ready = episodesReady(eps, mainVersionID(title), req.GetSeasons(), time.Now())
 	} else {
-		title, err := c.Title(ctx, titleID)
-		if err != nil {
-			s.unreachable(st, err)
-			return
-		}
 		ready = mainCopyReady(title)
 	}
 	if ready {
@@ -318,50 +321,66 @@ func (s *routerServer) waitStatus(ctx context.Context, c *holyarrs.Client, req *
 	s.withProgress(st, downloads, titleID, "")
 }
 
+func mainVersionID(t holyarrs.Title) int64 {
+	for _, v := range t.Versions {
+		if v.Main {
+			return v.ID
+		}
+	}
+	return 0
+}
+
 // mainCopyReady says whether the movie's main Version has its file.
 func mainCopyReady(t holyarrs.Title) bool {
-	for _, v := range t.Versions {
-		if !v.Main {
-			continue
-		}
-		for _, slot := range t.Slots {
-			if slot.VersionID == v.ID && slot.State == "in_library" {
-				return true
-			}
+	main := mainVersionID(t)
+	for _, slot := range t.Slots {
+		if main != 0 && slot.VersionID == main && slot.State == "in_library" {
+			return true
 		}
 	}
 	return false
 }
 
-// seasonsReady says whether every aired episode of the wanted seasons has a
-// file. No seasons named means the whole show: every regular season, as
-// HolyArrs counts it, leaving out specials.
-func seasonsReady(seasons []holyarrs.Season, wanted []int32) bool {
+// episodesReady is HolyArrs' own ready test for an ask (showReady), read from
+// the episodes view: the wanted seasons have aired episodes, and every one of
+// them that isn't dropped has its main copy in. Judging per episode keeps a
+// file for an episode still to air from covering a missing aired one, and a
+// season still to air from holding back one that is done. Seasons are TMDB's,
+// as Silo names them; none named means the whole show without specials.
+func episodesReady(eps []holyarrs.Episode, mainID int64, wanted []int32, now time.Time) bool {
 	want := map[int]bool{}
 	for _, n := range wanted {
 		want[int(n)] = true
 	}
-	if len(want) == 0 {
-		for _, s := range seasons {
-			if s.Number > 0 {
-				want[s.Number] = true
-			}
+	whole := len(want) == 0
+	aired, ready := 0, 0
+	for _, e := range eps {
+		season := e.Season
+		if e.TMDBSeason != nil {
+			season = *e.TMDBSeason
 		}
-	}
-	if len(want) == 0 {
-		return false
-	}
-	for _, s := range seasons {
-		if !want[s.Number] {
+		if whole && season <= 0 || !whole && !want[season] {
 			continue
 		}
-		delete(want, s.Number)
-		if s.Aired == 0 || s.InLibrary < s.Aired {
-			return false
+		if e.Dropped || e.AirDate == nil || e.AirDate.After(now) {
+			continue
+		}
+		aired++
+		if mainCopyIn(e, mainID) {
+			ready++
 		}
 	}
-	// A wanted season HolyArrs doesn't list has nothing on disk yet.
-	return len(want) == 0
+	return aired > 0 && aired == ready
+}
+
+// mainCopyIn counts a copy HolyArrs is upgrading as in, as HolyArrs does.
+func mainCopyIn(e holyarrs.Episode, mainID int64) bool {
+	for _, s := range e.Slots {
+		if mainID != 0 && s.VersionID == mainID && (s.State == "in_library" || s.State == "better_wanted") {
+			return true
+		}
+	}
+	return false
 }
 
 // withProgress turns a queued target into a downloading one when HolyArrs has
@@ -541,13 +560,20 @@ func firstConnection(conns []*pluginv1.RouterConnection) *pluginv1.RouterConnect
 	return nil
 }
 
+// connectionByID finds the server a target was sent to. A target with no
+// connection id comes with all the plugin's servers for it to pick from; one
+// with an id has no fallback, since another server's ask or title ids name
+// unrelated things.
 func connectionByID(conns []*pluginv1.RouterConnection, id string) *pluginv1.RouterConnection {
+	if id == "" {
+		return firstConnection(conns)
+	}
 	for _, c := range conns {
 		if c.GetId() == id {
 			return c
 		}
 	}
-	return firstConnection(conns)
+	return nil
 }
 
 func hasKind(kinds []string, want string) bool {
