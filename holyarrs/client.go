@@ -57,13 +57,15 @@ var ErrBadAnswer = errors.New("HolyArrs answered with something that is not JSON
 
 // Temporary says whether err is an outage worth trying again later: no
 // answer at all, an answer that could not be read, or a server error such
-// as the 503 HolyArrs sends while it starts. A refusal (4xx) is not.
+// as the 503 HolyArrs sends while it starts. A used-up weekly ask limit
+// (429) passes too, so the ask goes in once the limit resets. Any other
+// refusal (4xx) is not temporary.
 func Temporary(err error) bool {
 	if errors.Is(err, ErrUnreachable) || errors.Is(err, ErrBadAnswer) {
 		return true
 	}
 	s := StatusOf(err)
-	return s >= 500 || s == http.StatusRequestTimeout
+	return s >= 500 || s == http.StatusRequestTimeout || s == http.StatusTooManyRequests
 }
 
 // StatusOf returns the HTTP status of a HolyArrs error, or 0.

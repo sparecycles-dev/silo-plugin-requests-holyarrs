@@ -154,6 +154,9 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 		// Silo retries a submission whose call errors, with backoff, while a
 		// failed target is final; an outage must not end the request.
 		if holyarrs.Temporary(askErr) {
+			if holyarrs.StatusOf(askErr) == http.StatusTooManyRequests {
+				return nil, fmt.Errorf("Silo will try again later: %s", plainError(askErr))
+			}
 			return nil, fmt.Errorf("HolyArrs did not answer, Silo will try again: %s", plainError(askErr))
 		}
 	}

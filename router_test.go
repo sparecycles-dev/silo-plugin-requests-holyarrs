@@ -445,6 +445,21 @@ func TestFulfillErrorsWhileHolyArrsIsDown(t *testing.T) {
 	}
 }
 
+// HolyArrs answers 429 when the key's weekly ask limit is used up, with a
+// retry_at. That is not a refusal: Silo should retry it later.
+func TestFulfillRetriesWhenAskLimitIsReached(t *testing.T) {
+	f := newFake()
+	f.askStatus = http.StatusTooManyRequests
+	r, conn := newTestRouter(t, f)
+	resp, err := fulfillMovie(t, r, conn)
+	if err == nil {
+		t.Fatalf("429: resp = %v, want an error so Silo retries", resp)
+	}
+	if !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("429: err = %q, want it to say the ask limit was reached", err)
+	}
+}
+
 func TestFulfillRefusalFailsTheTarget(t *testing.T) {
 	f := newFake()
 	f.askStatus = http.StatusBadRequest

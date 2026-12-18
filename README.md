@@ -20,7 +20,7 @@ Declares `supports_seasons` and `reports_download_progress`. 4K series requests 
 
 Target ids the host stores: `ask:<id>`, `title:<id>` (already in the Library and ready), `wait:<title id>` (in the Library, the asked-for copy not on disk yet: done once the movie's main copy, or every aired episode of the requested seasons, has a file), `4k:<ask id>`, `4k-title:<title id>`.
 
-When HolyArrs can't be reached or answers with a server error (such as the 503 it sends while starting), Fulfill returns an error, so Silo keeps the request approved and retries it with backoff. A refusal (4xx) is a failed target with HolyArrs' own words.
+When HolyArrs can't be reached or answers with a server error (such as the 503 it sends while starting), Fulfill returns an error, so Silo keeps the request approved and retries it with backoff. The same goes for a used-up weekly ask limit (429): Silo keeps retrying until the limit resets. Any other refusal (4xx) is a failed target with HolyArrs' own words.
 
 ## Network access
 
