@@ -129,6 +129,7 @@ type AskInput struct {
 	ID         string `json:"id"`                // tmdb:<n>, tvdb:<n> or imdb:<tt>
 	Seasons    []int  `json:"seasons,omitempty"` // empty asks for the whole show
 	FutureOnly bool   `json:"future_only,omitempty"`
+	FourK      bool   `json:"four_k,omitempty"` // a show's 4K copy, asked apart from its main one
 }
 
 // Ask is one HolyArrs ask.

@@ -147,47 +147,50 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 		return &pluginv1.FulfillResponse{Message: err.Error()}, nil
 	}
 
-	// One ask covers the main copy; a 4K tier rides on the same ask.
+	// One ask covers the main copy; a 4K movie rides on the same ask. A 4K
+	// show is an ask of its own, on HolyArrs' 4K line.
 	result, askErr := c.CreateAsk(ctx, in)
-	if askErr != nil {
-		log.Printf("holyarrs: ask %s %s failed: %v", in.Kind, in.ID, askErr)
-		// Silo retries a submission whose call errors, with backoff, while a
-		// failed target is final; an outage must not end the request.
-		if holyarrs.Temporary(askErr) {
-			if holyarrs.StatusOf(askErr) == http.StatusTooManyRequests {
-				return nil, fmt.Errorf("Silo will try again later: %s", plainError(askErr))
-			}
-			return nil, fmt.Errorf("HolyArrs did not answer, Silo will try again: %s", plainError(askErr))
-		}
+	if err := retryable(in, askErr); err != nil {
+		return nil, err
 	}
 
+	var fourKResult holyarrs.AskResult
+	var fourKErr error
+	var fourKAsked bool
 	resp := &pluginv1.FulfillResponse{}
 	for _, q := range req.GetQualities() {
 		target := &pluginv1.FulfillmentTarget{Quality: q.GetId(), ConnectionId: conn.GetId()}
 		switch {
 		case askErr != nil:
 			target.Status, target.Message = statusFailed, plainError(askErr)
-		case q.GetIs4K() && in.Kind != "movie":
-			target.Status, target.Message = statusFailed, "HolyArrs takes 4K requests for movies only."
 		case q.GetIs4K() && !configOf(conn).takes4K():
 			target.Status, target.Message = statusFailed, "4K requests are switched off for this HolyArrs server."
+		case q.GetIs4K() && in.Kind == "show":
+			if !fourKAsked {
+				in4K := in
+				in4K.FourK = true
+				fourKResult, fourKErr = c.CreateAsk(ctx, in4K)
+				if err := retryable(in4K, fourKErr); err != nil {
+					return nil, err
+				}
+				fourKAsked = true
+			}
+			if fourKErr != nil {
+				target.Status, target.Message = statusFailed, plainError(fourKErr)
+				break
+			}
+			if fourKResult.Ask == nil && fourKResult.TitleID <= 0 {
+				target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
+				break
+			}
+			askTarget(target, fourKResult)
 		case q.GetIs4K() && result.Ask == nil && result.TitleID <= 0:
 			target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
 		case q.GetIs4K():
 			target.ExternalId = fourKRef(result)
 			target.Status, target.ExternalStatus = statusQueued, "4K asked"
-		case result.Ready:
-			target.ExternalId = ref(refTitle, result.TitleID)
-			target.Status, target.ExternalStatus = statusCompleted, "in library"
-		case result.Ask == nil && result.TitleID > 0:
-			target.ExternalId = ref(refWait, result.TitleID)
-			target.Status, target.ExternalStatus = statusQueued, "waiting for the copy"
-		case result.Ask == nil:
-			target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
 		default:
-			target.ExternalId = ref(refAsk, result.Ask.ID)
-			target.ExternalStatus = result.Ask.State
-			target.Status, target.Wording = askStatus(*result.Ask)
+			askTarget(target, result)
 		}
 		resp.Targets = append(resp.Targets, target)
 	}
@@ -195,6 +198,41 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 		resp.Message = plainError(askErr)
 	}
 	return resp, nil
+}
+
+// retryable turns a failed ask into an error when Silo should try again.
+// Silo retries a submission whose call errors, with backoff, while a failed
+// target is final; an outage must not end the request.
+func retryable(in holyarrs.AskInput, err error) error {
+	if err == nil {
+		return nil
+	}
+	log.Printf("holyarrs: ask %s %s failed: %v", in.Kind, in.ID, err)
+	if !holyarrs.Temporary(err) {
+		return nil
+	}
+	if holyarrs.StatusOf(err) == http.StatusTooManyRequests {
+		return fmt.Errorf("Silo will try again later: %s", plainError(err))
+	}
+	return fmt.Errorf("HolyArrs did not answer, Silo will try again: %s", plainError(err))
+}
+
+// askTarget fills a target from the answer to an ask for a copy of its own.
+func askTarget(target *pluginv1.FulfillmentTarget, result holyarrs.AskResult) {
+	switch {
+	case result.Ready:
+		target.ExternalId = ref(refTitle, result.TitleID)
+		target.Status, target.ExternalStatus = statusCompleted, "in library"
+	case result.Ask == nil && result.TitleID > 0:
+		target.ExternalId = ref(refWait, result.TitleID)
+		target.Status, target.ExternalStatus = statusQueued, "waiting for the copy"
+	case result.Ask == nil:
+		target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
+	default:
+		target.ExternalId = ref(refAsk, result.Ask.ID)
+		target.ExternalStatus = result.Ask.State
+		target.Status, target.Wording = askStatus(*result.Ask)
+	}
 }
 
 func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusRequest) (*pluginv1.CheckStatusResponse, error) {

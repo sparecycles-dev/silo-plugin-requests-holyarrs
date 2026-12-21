@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +32,7 @@ type fakeHolyArrs struct {
 	titles    map[int64]map[string]any
 	versions  []map[string]any
 	downloads []map[string]any
+	no4KShows bool // POST /asks with four_k answers 400: no 4K Pick rules
 }
 
 func newFake() *fakeHolyArrs {
@@ -80,6 +82,16 @@ func (f *fakeHolyArrs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(f.askStatus, map[string]any{"error": "HolyArrs is starting"})
 			return
 		}
+		if body["four_k"] == true && f.no4KShows {
+			write(400, map[string]any{"error": "no 4K Pick rules: add Pick rules named 4K first"})
+			return
+		}
+		if body["four_k"] == true {
+			ask := map[string]any{"id": 6, "state": "asked", "title_id": 42, "kind": body["kind"]}
+			f.asks[6] = ask
+			write(201, map[string]any{"ask": ask})
+			return
+		}
 		if f.conflict {
 			write(409, map[string]any{"error": "already in the Library", "ready": !f.notReady, "title_id": 77})
 			return
@@ -88,8 +100,9 @@ func (f *fakeHolyArrs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.asks[5] = ask
 		write(201, map[string]any{"ask": ask})
 	case strings.HasPrefix(r.URL.Path, "/api/v1/asks/"):
-		ask, ok := f.asks[5]
-		if !ok || r.URL.Path != "/api/v1/asks/5" {
+		id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/asks/"))
+		ask, ok := f.asks[int64(id)]
+		if !ok {
 			write(404, map[string]any{"error": "no such ask"})
 			return
 		}
@@ -205,8 +218,65 @@ func TestFulfillAlreadyInLibraryCompletes(t *testing.T) {
 	}
 }
 
-func TestFulfillTurnsAway4KShows(t *testing.T) {
-	r, conn := newTestRouter(t, newFake())
+func fulfillShow4K(t *testing.T, f *fakeHolyArrs, qs ...*pluginv1.RequestedQuality) *pluginv1.FulfillResponse {
+	t.Helper()
+	r, base := newTestRouter(t, f)
+	conn := connWith(t, base, map[string]any{"supports_4k": true, "four_k_pick_rules_id": "2"})
+	resp, err := r.Fulfill(context.Background(), &pluginv1.FulfillRequest{
+		Request:     &pluginv1.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tvdb": "75692"}, Seasons: []int32{1}},
+		Qualities:   qs,
+		Connections: []*pluginv1.RouterConnection{conn},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestFulfill4KShowAsksForTheFourKLine(t *testing.T) {
+	f := newFake()
+	resp := fulfillShow4K(t, f, &pluginv1.RequestedQuality{Id: "1080p"}, &pluginv1.RequestedQuality{Id: "2160p", Is4K: true})
+	if len(f.asked) != 2 || f.asked[0]["four_k"] != nil || f.asked[1]["four_k"] != true || f.asked[1]["kind"] != "show" {
+		t.Fatalf("asks = %v, want a plain ask then a four_k show ask", f.asked)
+	}
+	if tg := resp.GetTargets()[0]; tg.GetExternalId() != "ask:5" {
+		t.Fatalf("main target = %v, want ask:5", tg)
+	}
+	if tg := resp.GetTargets()[1]; tg.GetExternalId() != "ask:6" || tg.GetStatus() != statusQueued {
+		t.Fatalf("4K target = %v, want queued ask:6", tg)
+	}
+	r, base := newTestRouter(t, f)
+	conn := connWith(t, base, map[string]any{"supports_4k": true, "four_k_pick_rules_id": "2"})
+	f.asks[6]["state"] = "available"
+	st, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+		Request:     &pluginv1.RequestDescriptor{MediaType: "series"},
+		Targets:     []*pluginv1.TargetRef{{Quality: "2160p", ConnectionId: "c1", ExternalId: "ask:6"}},
+		Connections: []*pluginv1.RouterConnection{conn},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.GetStatuses()[0].GetStatus(); got != statusCompleted {
+		t.Fatalf("4K status = %v, want completed", got)
+	}
+}
+
+func TestFulfill4KShowRefusedLeavesMainTarget(t *testing.T) {
+	f := newFake()
+	f.no4KShows = true
+	resp := fulfillShow4K(t, f, &pluginv1.RequestedQuality{Id: "1080p"}, &pluginv1.RequestedQuality{Id: "2160p", Is4K: true})
+	if tg := resp.GetTargets()[0]; tg.GetExternalId() != "ask:5" || tg.GetStatus() == statusFailed {
+		t.Fatalf("main target = %v, want ask:5 not failed", tg)
+	}
+	tg := resp.GetTargets()[1]
+	if tg.GetStatus() != statusFailed || !strings.Contains(tg.GetMessage(), "no 4K Pick rules") {
+		t.Fatalf("4K target = %v, want failed with HolyArrs' message", tg)
+	}
+}
+
+func TestFulfill4KShowRefusedWhenSwitchOff(t *testing.T) {
+	r, base := newTestRouter(t, newFake())
+	conn := connWith(t, base, map[string]any{"supports_4k": false, "four_k_pick_rules_id": "2"})
 	resp, _ := r.Fulfill(context.Background(), &pluginv1.FulfillRequest{
 		Request:     &pluginv1.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tvdb": "75692"}},
 		Qualities:   []*pluginv1.RequestedQuality{{Id: "2160p", Is4K: true}},
