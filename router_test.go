@@ -308,7 +308,7 @@ func TestCheckStatusAvailableAndTurnedDown(t *testing.T) {
 }
 
 // Targets saved as 4k:<ask id> by earlier versions still resolve. The plugin
-// no longer adds the Version itself, only reads it.
+// no longer adds the Version itself, so a title without one has failed.
 func TestCheckStatusLegacy4KRefStillResolves(t *testing.T) {
 	f := newFake()
 	f.asks[5] = map[string]any{"id": 5, "state": "approved", "title_id": 42}
@@ -320,8 +320,8 @@ func TestCheckStatusLegacy4KRefStillResolves(t *testing.T) {
 		})
 		return resp.GetStatuses()[0]
 	}
-	if st := check(); st.GetStatus() != statusQueued {
-		t.Fatalf("no 4K Version yet = %v, want queued", st)
+	if st := check(); st.GetStatus() != statusFailed {
+		t.Fatalf("no 4K Version = %v, want failed", st)
 	}
 	f.versions = []map[string]any{{"id": 900, "label": "4K"}}
 	if st := check(); st.GetStatus() != statusQueued {

@@ -293,7 +293,8 @@ func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatu
 }
 
 // fourKStatus reports the 4K Version of a title for a legacy 4k:<id> target.
-// It only reads: a Version the old plugin never added stays wanted.
+// It only reads. With no 4K Version the target has failed: this plugin no
+// longer adds one, so waiting would leave the request open for good.
 func (s *routerServer) fourKStatus(ctx context.Context, c *holyarrs.Client, st *pluginv1.TargetStatus, titleID int64, downloads []holyarrs.Download) {
 	title, err := c.Title(ctx, titleID)
 	if err != nil {
@@ -302,7 +303,7 @@ func (s *routerServer) fourKStatus(ctx context.Context, c *holyarrs.Client, st *
 	}
 	v := fourKVersion(title)
 	if v == nil {
-		st.Status, st.ExternalStatus = statusQueued, "4K wanted"
+		st.Status, st.Message = statusFailed, "HolyArrs has no 4K Version for this title."
 		return
 	}
 	for _, slot := range title.Slots {
