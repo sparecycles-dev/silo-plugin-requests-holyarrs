@@ -9,12 +9,13 @@ Silo owns the request (who asked, approval, limits). HolyArrs owns everything af
 | Silo call | HolyArrs |
 |---|---|
 | Fulfill (HD) | `POST /api/v1/asks` with the TMDB/TVDB/IMDb id and only the requested seasons |
+| Fulfill (4K series) | A second `POST /api/v1/asks` with `four_k: true` and the same seasons |
 | Fulfill (4K movie) | Rides on the same ask; once it has a title, adds a **4K** Version with the pick rules chosen in Silo |
 | CheckStatus | Ask state (`asked`, `approved`, `available`, `turned_down`), plus download progress from `/api/v1/downloads/view`. While a title HolyArrs has waits, the request's step says why: **Not out yet** (with the date HolyArrs starts getting it), **Waiting for the copy** or **Waiting for episodes**, in place of "Searching" |
 | ListConfigOptions | HolyArrs movie pick rules, for the 4K choice |
 | TestConnection | `/api/v1/health` and `/api/v1/pick-rules` with the key |
 
-Declares `supports_seasons` and `reports_download_progress`. 4K series requests are turned away.
+Declares `supports_seasons` and `reports_download_progress`. A 4K series request is a second ask with `four_k` set, on HolyArrs' own 4K line for shows; HolyArrs's refusal (such as no 4K Pick rules) fails only that 4K target.
 
 4K is off unless the connection's **HolyArrs takes 4K requests** switch (`supports_4k`) is on. Silo reads that same key: with it off, Silo sends no 4K tier at all, so requests don't end up with a failed 4K target beside a finished HD copy. With it on, pick the HolyArrs pick rules for 4K movies.
 
