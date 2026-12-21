@@ -23,6 +23,10 @@ import (
 //	ask:<ask id>       the main copy, asked for in HolyArrs
 //	title:<title id>   the main copy, already in the Library and ready when asked
 //	wait:<title id>    the title is in the Library, the asked-for copy not yet
+//
+// A 4K copy is an ask of its own and uses the same ids. Legacy, from when the
+// plugin added a movie's 4K Version itself, and still read:
+//
 //	4k:<ask id>        a 4K Version, added once the ask has a title
 //	4k-title:<id>      a 4K Version of a title that was already in the Library
 const (
@@ -62,12 +66,11 @@ func defaultClientFactory(h *http.Client) clientFactory {
 type connConfig struct {
 	// fourKOn is the "HolyArrs takes 4K requests" switch. Silo reads the same
 	// supports_4k key and sends no 4K tier while it is off.
-	fourKOn          bool
-	fourKPickRulesID int64
+	fourKOn bool
 }
 
-// takes4K says whether a 4K tier may become a 4K Version in HolyArrs.
-func (c connConfig) takes4K() bool { return c.fourKOn && c.fourKPickRulesID > 0 }
+// takes4K says whether a 4K tier may be asked of HolyArrs.
+func (c connConfig) takes4K() bool { return c.fourKOn }
 
 func configOf(conn *pluginv1.RouterConnection) connConfig {
 	var cfg connConfig
@@ -75,17 +78,18 @@ func configOf(conn *pluginv1.RouterConnection) connConfig {
 		return cfg
 	}
 	m := conn.GetConfig().AsMap()
-	switch v := m["four_k_pick_rules_id"].(type) {
-	case float64:
-		cfg.fourKPickRulesID = int64(v)
-	case string:
-		cfg.fourKPickRulesID, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	}
 	if on, ok := m["supports_4k"].(bool); ok {
 		cfg.fourKOn = on
 	} else {
-		// Saved before the switch existed: picked pick rules meant 4K was wanted.
-		cfg.fourKOn = cfg.fourKPickRulesID > 0
+		// Saved before the switch existed: picked pick rules meant 4K was
+		// wanted. four_k_pick_rules_id is otherwise unused now.
+		switch v := m["four_k_pick_rules_id"].(type) {
+		case float64:
+			cfg.fourKOn = v > 0
+		case string:
+			id, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			cfg.fourKOn = id > 0
+		}
 	}
 	return cfg
 }
@@ -102,34 +106,13 @@ func (s *routerServer) TestConnection(ctx context.Context, req *pluginv1.TestCon
 	return &pluginv1.TestConnectionResponse{Ok: true, Message: "Connected to HolyArrs."}, nil
 }
 
-func (s *routerServer) ListConfigOptions(ctx context.Context, req *pluginv1.ListConfigOptionsRequest) (*pluginv1.ListConfigOptionsResponse, error) {
-	rules, err := s.client(req.GetConnection()).PickRules(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list HolyArrs pick rules: %s", plainError(err))
-	}
-	list := &pluginv1.ConfigOptionList{}
-	for _, r := range rules {
-		if !hasKind(r.Kinds, "movie") {
-			continue
-		}
-		list.Options = append(list.Options, &pluginv1.ConfigOption{Value: strconv.FormatInt(r.ID, 10), Label: r.Name})
-	}
-	return &pluginv1.ListConfigOptionsResponse{OptionsByField: map[string]*pluginv1.ConfigOptionList{"four_k_pick_rules_id": list}}, nil
+// ListConfigOptions has nothing to list: the config has no dynamic choices.
+func (s *routerServer) ListConfigOptions(context.Context, *pluginv1.ListConfigOptionsRequest) (*pluginv1.ListConfigOptionsResponse, error) {
+	return &pluginv1.ListConfigOptionsResponse{}, nil
 }
 
 func (s *routerServer) Validate(_ context.Context, req *pluginv1.ValidateRequest) (*pluginv1.ValidateResponse, error) {
 	resp := &pluginv1.ValidateResponse{FieldErrors: map[string]string{}}
-	if req.GetConnection().GetConfig() != nil {
-		cfg := configOf(req.GetConnection())
-		v, picked := req.GetConnection().GetConfig().AsMap()["four_k_pick_rules_id"]
-		picked = picked && v != nil && v != ""
-		switch {
-		case picked && cfg.fourKPickRulesID <= 0:
-			resp.FieldErrors["four_k_pick_rules_id"] = "Pick a HolyArrs pick rule set."
-		case cfg.fourKOn && !picked:
-			resp.FieldErrors["four_k_pick_rules_id"] = "Pick the HolyArrs pick rules for 4K movies, or switch 4K requests off."
-		}
-	}
 	if len(req.GetSiblings()) > 0 {
 		resp.FormError = "One HolyArrs server is enough: it takes movies, shows and 4K."
 	}
@@ -147,47 +130,45 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 		return &pluginv1.FulfillResponse{Message: err.Error()}, nil
 	}
 
-	// One ask covers the main copy; a 4K tier rides on the same ask.
+	// One ask covers the main copy. A 4K copy of a movie or show is an ask of
+	// its own, on HolyArrs' 4K line; HolyArrs picks with its Pick rules named 4K.
 	result, askErr := c.CreateAsk(ctx, in)
-	if askErr != nil {
-		log.Printf("holyarrs: ask %s %s failed: %v", in.Kind, in.ID, askErr)
-		// Silo retries a submission whose call errors, with backoff, while a
-		// failed target is final; an outage must not end the request.
-		if holyarrs.Temporary(askErr) {
-			if holyarrs.StatusOf(askErr) == http.StatusTooManyRequests {
-				return nil, fmt.Errorf("Silo will try again later: %s", plainError(askErr))
-			}
-			return nil, fmt.Errorf("HolyArrs did not answer, Silo will try again: %s", plainError(askErr))
-		}
+	if err := retryable(in, askErr); err != nil {
+		return nil, err
 	}
 
+	var fourKResult holyarrs.AskResult
+	var fourKErr error
+	var fourKAsked bool
 	resp := &pluginv1.FulfillResponse{}
 	for _, q := range req.GetQualities() {
 		target := &pluginv1.FulfillmentTarget{Quality: q.GetId(), ConnectionId: conn.GetId()}
 		switch {
 		case askErr != nil:
 			target.Status, target.Message = statusFailed, plainError(askErr)
-		case q.GetIs4K() && in.Kind != "movie":
-			target.Status, target.Message = statusFailed, "HolyArrs takes 4K requests for movies only."
 		case q.GetIs4K() && !configOf(conn).takes4K():
 			target.Status, target.Message = statusFailed, "4K requests are switched off for this HolyArrs server."
-		case q.GetIs4K() && result.Ask == nil && result.TitleID <= 0:
-			target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
 		case q.GetIs4K():
-			target.ExternalId = fourKRef(result)
-			target.Status, target.ExternalStatus = statusQueued, "4K asked"
-		case result.Ready:
-			target.ExternalId = ref(refTitle, result.TitleID)
-			target.Status, target.ExternalStatus = statusCompleted, "in library"
-		case result.Ask == nil && result.TitleID > 0:
-			target.ExternalId = ref(refWait, result.TitleID)
-			target.Status, target.ExternalStatus = statusQueued, "waiting for the copy"
-		case result.Ask == nil:
-			target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
+			if !fourKAsked {
+				in4K := in
+				in4K.FourK = true
+				fourKResult, fourKErr = c.CreateAsk(ctx, in4K)
+				if err := retryable(in4K, fourKErr); err != nil {
+					return nil, err
+				}
+				fourKAsked = true
+			}
+			if fourKErr != nil {
+				target.Status, target.Message = statusFailed, plainError(fourKErr)
+				break
+			}
+			if fourKResult.Ask == nil && fourKResult.TitleID <= 0 {
+				target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
+				break
+			}
+			askTarget(target, fourKResult)
 		default:
-			target.ExternalId = ref(refAsk, result.Ask.ID)
-			target.ExternalStatus = result.Ask.State
-			target.Status, target.Wording = askStatus(*result.Ask)
+			askTarget(target, result)
 		}
 		resp.Targets = append(resp.Targets, target)
 	}
@@ -195,6 +176,41 @@ func (s *routerServer) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest
 		resp.Message = plainError(askErr)
 	}
 	return resp, nil
+}
+
+// retryable turns a failed ask into an error when Silo should try again.
+// Silo retries a submission whose call errors, with backoff, while a failed
+// target is final; an outage must not end the request.
+func retryable(in holyarrs.AskInput, err error) error {
+	if err == nil {
+		return nil
+	}
+	log.Printf("holyarrs: ask %s %s failed: %v", in.Kind, in.ID, err)
+	if !holyarrs.Temporary(err) {
+		return nil
+	}
+	if holyarrs.StatusOf(err) == http.StatusTooManyRequests {
+		return fmt.Errorf("Silo will try again later: %s", plainError(err))
+	}
+	return fmt.Errorf("HolyArrs did not answer, Silo will try again: %s", plainError(err))
+}
+
+// askTarget fills a target from the answer to an ask for a copy of its own.
+func askTarget(target *pluginv1.FulfillmentTarget, result holyarrs.AskResult) {
+	switch {
+	case result.Ready:
+		target.ExternalId = ref(refTitle, result.TitleID)
+		target.Status, target.ExternalStatus = statusCompleted, "in library"
+	case result.Ask == nil && result.TitleID > 0:
+		target.ExternalId = ref(refWait, result.TitleID)
+		target.Status, target.ExternalStatus = statusQueued, "waiting for the copy"
+	case result.Ask == nil:
+		target.Status, target.Message = statusFailed, "HolyArrs did not return an ask."
+	default:
+		target.ExternalId = ref(refAsk, result.Ask.ID)
+		target.ExternalStatus = result.Ask.State
+		target.Status, target.Wording = askStatus(*result.Ask)
+	}
 }
 
 func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusRequest) (*pluginv1.CheckStatusResponse, error) {
@@ -249,6 +265,8 @@ func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatu
 				s.withProgress(st, downloads, ask.TitleID, "")
 			}
 		case ref4K, ref4KTitle:
+			// Legacy: targets made when a movie's 4K copy was a Version added
+			// by the plugin. New 4K targets are plain asks (ask:<id>).
 			titleID := id
 			if kind == ref4K {
 				ask, err := c.Ask(ctx, id)
@@ -268,33 +286,25 @@ func (s *routerServer) CheckStatus(ctx context.Context, req *pluginv1.CheckStatu
 				st.Wording = &pluginv1.RequestStatusWording{Label: "Awaiting approval", Detail: "HolyArrs adds the 4K copy once the ask is approved."}
 				continue
 			}
-			s.fourKStatus(ctx, c, configOf(conn), st, titleID, downloads)
+			s.fourKStatus(ctx, c, st, titleID, downloads)
 		}
 	}
 	return resp, nil
 }
 
-// fourKStatus makes sure the title has a 4K Version, then reports its copy.
-func (s *routerServer) fourKStatus(ctx context.Context, c *holyarrs.Client, cfg connConfig, st *pluginv1.TargetStatus, titleID int64, downloads []holyarrs.Download) {
-	// A status check must never add a 4K Version the admin has switched off.
-	if !cfg.takes4K() {
-		st.Status, st.Message = statusFailed, "4K requests are switched off for this HolyArrs server."
-		return
-	}
+// fourKStatus reports the 4K Version of a title for a legacy 4k:<id> target.
+// It only reads. With no 4K Version the target has failed: this plugin no
+// longer adds one, so waiting would leave the request open for good.
+func (s *routerServer) fourKStatus(ctx context.Context, c *holyarrs.Client, st *pluginv1.TargetStatus, titleID int64, downloads []holyarrs.Download) {
 	title, err := c.Title(ctx, titleID)
 	if err != nil {
 		s.unreachable(st, err)
 		return
 	}
-	v := fourKVersion(title, cfg)
+	v := fourKVersion(title)
 	if v == nil {
-		added, err := c.AddVersion(ctx, titleID, holyarrs.VersionInput{Label: fourKLabel, PickRulesID: cfg.fourKPickRulesID, KeepUpToDate: true})
-		if err != nil {
-			s.unreachable(st, err)
-			return
-		}
-		log.Printf("holyarrs: added a 4K Version to title %d", titleID)
-		v = &added
+		st.Status, st.Message = statusFailed, "HolyArrs has no 4K Version for this title."
+		return
 	}
 	for _, slot := range title.Slots {
 		if slot.VersionID == v.ID && slot.State == "in_library" {
@@ -584,19 +594,9 @@ func askInput(r *pluginv1.RequestDescriptor) (holyarrs.AskInput, error) {
 	return in, nil
 }
 
-func fourKRef(r holyarrs.AskResult) string {
-	if r.Ready || r.Ask == nil {
-		return ref(ref4KTitle, r.TitleID)
-	}
-	return ref(ref4K, r.Ask.ID)
-}
-
-func fourKVersion(t holyarrs.Title, cfg connConfig) *holyarrs.Version {
+func fourKVersion(t holyarrs.Title) *holyarrs.Version {
 	for i, v := range t.Versions {
-		if v.Main {
-			continue
-		}
-		if strings.EqualFold(v.Label, fourKLabel) || (cfg.fourKPickRulesID > 0 && v.PickRulesID == cfg.fourKPickRulesID) {
+		if !v.Main && strings.EqualFold(v.Label, fourKLabel) {
 			return &t.Versions[i]
 		}
 	}
@@ -644,18 +644,6 @@ func connectionByID(conns []*pluginv1.RouterConnection, id string) *pluginv1.Rou
 		}
 	}
 	return nil
-}
-
-func hasKind(kinds []string, want string) bool {
-	if len(kinds) == 0 {
-		return true
-	}
-	for _, k := range kinds {
-		if k == want {
-			return true
-		}
-	}
-	return false
 }
 
 func clamp01(f float64) float64 {

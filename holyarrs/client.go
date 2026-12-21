@@ -129,6 +129,7 @@ type AskInput struct {
 	ID         string `json:"id"`                // tmdb:<n>, tvdb:<n> or imdb:<tt>
 	Seasons    []int  `json:"seasons,omitempty"` // empty asks for the whole show
 	FutureOnly bool   `json:"future_only,omitempty"`
+	FourK      bool   `json:"four_k,omitempty"` // a show's 4K copy, asked apart from its main one
 }
 
 // Ask is one HolyArrs ask.
@@ -240,20 +241,6 @@ func (c *Client) Episodes(ctx context.Context, titleID int64) ([]Episode, error)
 	}
 	err := c.do(ctx, http.MethodGet, "/titles/"+strconv.FormatInt(titleID, 10)+"/episodes", nil, &out)
 	return out.Episodes, err
-}
-
-// VersionInput is the body of POST /titles/{id}/versions.
-type VersionInput struct {
-	Label        string `json:"label"`
-	PickRulesID  int64  `json:"pick_rules_id"`
-	KeepUpToDate bool   `json:"keep_up_to_date"`
-}
-
-// AddVersion adds a Version, such as a 4K copy beside the main one.
-func (c *Client) AddVersion(ctx context.Context, titleID int64, in VersionInput) (Version, error) {
-	var out Version
-	err := c.do(ctx, http.MethodPost, "/titles/"+strconv.FormatInt(titleID, 10)+"/versions", in, &out)
-	return out, err
 }
 
 // PickRule is one HolyArrs pick rule set.

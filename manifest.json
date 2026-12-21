@@ -5,9 +5,9 @@
   "silo_api_version": "v1",
   "presentation": {
     "display_name": "HolyArrs Requests",
-    "summary": "Fulfils movie and series requests through HolyArrs asks, with season requests, 4K Versions and download progress.",
-    "description_markdown": "Sends each approved Silo request to HolyArrs as an ask (`POST /api/v1/asks`), so HolyArrs keeps the request history, picks the release and imports it. A series request asks only for the requested seasons. Request progress comes from the HolyArrs downloads view. 4K is off unless you switch it on: then a 4K movie request adds a 4K Version to the title with the pick rules you choose.\n\n**Network access:** the plugin talks only to the HolyArrs address saved on the request server, with that server's API key.",
-    "setup_markdown": "1. In HolyArrs, open **Settings > API > API keys** and make a key with the **write** scope, as an owner who can manage the Library.\n2. In Silo, add a request server of kind **HolyArrs**: the HolyArrs address (such as `http://holyarrs:6262`) and that key.\n3. Optional: switch on **HolyArrs takes 4K requests** and pick the HolyArrs pick rules for 4K movies. Leave it off and Silo sends no 4K requests.\n4. Point the request routes at the new server.",
+    "summary": "Fulfils movie and series requests through HolyArrs asks, with season requests, 4K asks and download progress.",
+    "description_markdown": "Sends each approved Silo request to HolyArrs as an ask (`POST /api/v1/asks`), so HolyArrs keeps the request history, picks the release and imports it. A series request asks only for the requested seasons. Request progress comes from the HolyArrs downloads view. 4K is off unless you switch it on: then a 4K request is a second ask with `four_k: true`, and HolyArrs picks with its own Pick rules named 4K.\n\n**Network access:** the plugin talks only to the HolyArrs address saved on the request server, with that server's API key.",
+    "setup_markdown": "1. In HolyArrs, open **Settings > API > API keys** and make a key with the **write** scope, as an owner who can manage the Library.\n2. In Silo, add a request server of kind **HolyArrs**: the HolyArrs address (such as `http://holyarrs:6262`) and that key.\n3. Optional: switch on **HolyArrs takes 4K requests**, with Pick rules named 4K set up in HolyArrs. Leave it off and Silo sends no 4K requests.\n4. Point the request routes at the new server.",
     "homepage_url": "https://github.com/sparecycles-dev/silo-plugin-requests-holyarrs",
     "source_url": "https://github.com/sparecycles-dev/silo-plugin-requests-holyarrs",
     "support_url": "https://github.com/sparecycles-dev/silo-plugin-requests-holyarrs/issues",
@@ -62,30 +62,15 @@
         {
           "key": "connection",
           "title": "Connection",
-          "json_schema": "{\"type\":\"object\",\"properties\":{\"supports_4k\":{\"type\":\"boolean\"},\"four_k_pick_rules_id\":{\"type\":\"string\"}}}",
+          "json_schema": "{\"type\":\"object\",\"properties\":{\"supports_4k\":{\"type\":\"boolean\"},\"four_k_pick_rules_id\":{\"type\":\"string\",\"description\":\"No longer used: HolyArrs picks 4K with its own Pick rules named 4K. Kept so saved configs still validate.\"}}}",
           "admin_form": {
             "fields": [
               {
                 "key": "supports_4k",
                 "label": "HolyArrs takes 4K requests",
-                "description": "Off: Silo sends HolyArrs no 4K requests. On: a 4K movie request adds a 4K Version with the pick rules below.",
+                "description": "Off: Silo sends HolyArrs no 4K requests. On: a 4K request is a second ask on the HolyArrs 4K line, picked with its Pick rules named 4K.",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
                 "default_value": false
-              },
-              {
-                "key": "four_k_pick_rules_id",
-                "label": "Pick rules for 4K movies",
-                "description": "A 4K movie request adds a 4K Version with these pick rules.",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "dynamic_options": true,
-                "show_when": [
-                  {
-                    "field": "supports_4k",
-                    "equals": [
-                      "true"
-                    ]
-                  }
-                ]
               }
             ]
           }
