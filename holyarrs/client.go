@@ -243,20 +243,6 @@ func (c *Client) Episodes(ctx context.Context, titleID int64) ([]Episode, error)
 	return out.Episodes, err
 }
 
-// VersionInput is the body of POST /titles/{id}/versions.
-type VersionInput struct {
-	Label        string `json:"label"`
-	PickRulesID  int64  `json:"pick_rules_id"`
-	KeepUpToDate bool   `json:"keep_up_to_date"`
-}
-
-// AddVersion adds a Version, such as a 4K copy beside the main one.
-func (c *Client) AddVersion(ctx context.Context, titleID int64, in VersionInput) (Version, error) {
-	var out Version
-	err := c.do(ctx, http.MethodPost, "/titles/"+strconv.FormatInt(titleID, 10)+"/versions", in, &out)
-	return out, err
-}
-
 // PickRule is one HolyArrs pick rule set.
 type PickRule struct {
 	ID    int64    `json:"id"`
